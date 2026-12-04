@@ -13,6 +13,7 @@
 
 #include "vanilla_settings.hpp"
 
+#include "buff_release.hpp"
 #include "game_memory.hpp"
 #include "hotkeys.hpp"
 #include "item_shop_ids.hpp"
@@ -3374,9 +3375,25 @@ void sync_buffs() noexcept {
         const bool forever = kForeverIds[c] != count && value_of(kForeverIds[c]);
         const int percent = forever ? kLockedPercent : value_of(kBuffIds[c]);
         if (percent == g_buffs.applied_percent[c]) continue;
-        for (std::size_t r = 0; r < g_buffs.rows[c].size(); ++r)
-            game::write(g_buffs.rows[c][r] + 0x8, forever ? -1.0f : g_buffs.original[c][r] * percent / 100.0f);
+        std::vector<float> lengths(g_buffs.rows[c].size());
+        for (std::size_t r = 0; r < g_buffs.rows[c].size(); ++r) {
+            lengths[r] = forever ? -1.0f : g_buffs.original[c][r] * percent / 100.0f;
+            game::write(g_buffs.rows[c][r] + 0x8, lengths[r]);
+        }
+        const bool was_forever = g_buffs.applied_percent[c] == kLockedPercent;
         g_buffs.applied_percent[c] = percent;
+        // Turned off: buffs already on the player keep the -1 they were
+        // applied with, so they get their timed length back as well.
+        if (was_forever && !forever) {
+            const std::size_t released = buff_release::release(game::player_special_effect(g_statics),
+                g_buffs.rows[c], lengths,
+                [](std::uintptr_t address, auto& value) { return game::read(address, value); },
+                [](std::uintptr_t address, auto value) { return game::write(address, value); });
+            wchar_t message[128]{};
+            swprintf_s(message, L"Permanent %s buffs off: %zu active effects on the player timed again.",
+                c == 0 ? L"weapon" : L"self", released);
+            log(message);
+        }
     }
     const bool stack = value_of(stack_buffs) != 0;
     if (stack != g_buffs.stack_applied) {
@@ -14339,6 +14356,51 @@ int audit(LogFn log_fn) noexcept {
     return unavailable;
 }
 
+// Solid Uncapper looks for the frame limiter's original bytes while it starts.
+// If they are already changed it reports Max FPS as not found and finishes too
+// late for its menu button. When it is installed, the FPS options wait until it
+// has had time to look, even if it loads after NativeTweaks (Elden Mod Loader).
+constexpr const wchar_t* kSolidUncapperNames[]{L"Solid Uncapper.dll", L"SolidUncapper.dll"};
+constexpr DWORD kSolidUncapperLoadWaitMs = 15000;
+constexpr DWORD kSolidUncapperStartMs = 12000;
+
+bool solid_uncapper_loaded() noexcept {
+    for (const wchar_t* name : kSolidUncapperNames)
+        if (GetModuleHandleW(name)) return true;
+    return false;
+}
+
+bool solid_uncapper_installed() noexcept {
+    if (solid_uncapper_loaded()) return true;
+    HMODULE own{};
+    wchar_t path[MAX_PATH]{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&solid_uncapper_loaded), &own)) return false;
+    const DWORD length = GetModuleFileNameW(own, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return false;
+    wchar_t* slash = wcsrchr(path, L'\\');
+    if (!slash) return false;
+    slash[1] = 0;
+    for (const wchar_t* name : kSolidUncapperNames) {
+        const std::wstring candidate = std::wstring(path) + name;
+        if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    }
+    return false;
+}
+
+bool is_fps_option(Id id) noexcept {
+    return id == fps_unlock || id == fps_limit || id == refresh_rate;
+}
+
+DWORD WINAPI solid_uncapper_fps_worker(void*) noexcept {
+    const ULONGLONG start = GetTickCount64();
+    while (!solid_uncapper_loaded() && GetTickCount64() - start < kSolidUncapperLoadWaitMs) Sleep(100);
+    if (solid_uncapper_loaded()) Sleep(kSolidUncapperStartMs);
+    apply(fps_unlock);  // covers the unlock, the limit and the refresh rate
+    log(L"FPS options applied after waiting for Solid Uncapper.");
+    return 0;
+}
+
 void initialize(const std::wstring& config_path, LogFn log_fn) noexcept {
     g_log = log_fn;
     g_config_path = config_path;
@@ -14384,9 +14446,16 @@ void initialize(const std::wstring& config_path, LogFn log_fn) noexcept {
     load_settings();
     load_ranges();
     g_param_event = CreateEventW(nullptr, FALSE, TRUE, nullptr);
+    const bool wait_for_solid = solid_uncapper_installed();
+    bool fps_deferred = false;
     for (std::size_t i = 0; i < count; ++i) {
-        if (!available(static_cast<Id>(i))) continue;
-        if (value_of(static_cast<Id>(i)) != g_options[i].fallback) apply(static_cast<Id>(i));
+        const Id id = static_cast<Id>(i);
+        if (!available(id) || value_of(id) == g_options[i].fallback) continue;
+        if (wait_for_solid && is_fps_option(id)) {
+            fps_deferred = true;
+            continue;
+        }
+        apply(id);
     }
     // Only apply() patches the spirit slot search (audit 2026-11-08: with
     // the old on-by-default setting it stayed at 10 per player).
@@ -14397,6 +14466,7 @@ void initialize(const std::wstring& config_path, LogFn log_fn) noexcept {
     g_freeze_writes.store(true, std::memory_order_release);
     install_exit_free_guard();
     start_thread(&game_thread_probe_worker, L"game thread probe");
+    if (fps_deferred) start_thread(&solid_uncapper_fps_worker, L"solid uncapper fps");
     if (!g_config_path.empty()) {
         g_save_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (g_save_event) start_thread(&save_worker, L"save");

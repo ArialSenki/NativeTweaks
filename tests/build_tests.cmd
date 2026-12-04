@@ -10,4 +10,6 @@ out\hotkeys_test.exe || exit /b 1
 cl /nologo /std:c++17 /EHsc /W4 /utf-8 /Fo:out\ /Fe:out\aligned_guard_test.exe aligned_guard_test.cpp || exit /b 1
 out\aligned_guard_test.exe || exit /b 1
 cl /nologo /std:c++17 /EHsc /W4 /utf-8 /Fo:out\ /Fe:out\item_shop_ids_test.exe item_shop_ids_test.cpp || exit /b 1
-out\item_shop_ids_test.exe
+out\item_shop_ids_test.exe || exit /b 1
+cl /nologo /std:c++17 /EHsc /W4 /utf-8 /Fo:out\ /Fe:out\buff_release_test.exe buff_release_test.cpp || exit /b 1
+out\buff_release_test.exe

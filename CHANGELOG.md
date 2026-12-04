@@ -2,6 +2,99 @@
 
 Same entries as the [Nexus page](https://www.nexusmods.com/eldenring/mods/11339). Newest first.
 
+## r164
+
+- Fixed: turning Permanent weapon buffs or Permanent self buffs off now also ends the buffs you already have: they run for their normal length and wear off, instead of lasting until you fast travel or reload. This covers your own character; buffs already on allies stay until a reload. Nexus report.
+- Fixed: mod menus stayed off when Solid Uncapper loaded after ERNativeUI (Elden Mod Loader). ERNativeUI now waits longer for it, the wait can be set with [Compatibility] SolidUncapperWaitMs in ERNativeUI.ini, and it says so clearly when it was too late. Nexus report.
+- Fixed: with Unlock frame rate on, Solid Uncapper loading after NativeTweaks (Elden Mod Loader) no longer warns that Max FPS could not be applied or loses its Game Options button. When Solid Uncapper is installed, NativeTweaks applies its frame rate options about 12 seconds after Solid starts.
+- Fixed: built-in Multiple Spirit Ashes: an upgraded Ash of several spirits (+1 to +10) counts as one ash for the limits, and using its item again dismisses all of its spirits. Nexus report.
+- Fixed: a damaged talk menu file can no longer be read past its end when the menu rows are widened.
+
+## r163
+
+- Added: Keep the time on death (World, off by default). When you die, the time of day stays as it was instead of going back to morning, so night is still night after you respawn. Works with Set time of day and Freeze time.
+- Added: Extra memory slots (Equipment, 0-12). More memory slots for spells on top of Memory Stones and talismans, up to the game's own limit of 14. Nothing is written to the save.
+- Known issue: Craft in combat does not work with ELDEN RING Reforged yet (Crafting stays greyed in combat). It works in the base game and with The Convergence.
+
+## r162
+
+- Added: Item Shop sections for overhauls. With ELDEN RING Reforged or The Convergence, F11 > Item Shop has "Reforged" or "Convergence" ("Mod items" with another mod that adds items) with the items the overhaul adds, laid out like the game's shops and named in the mod's own text.
+- Fixed: with The Convergence the game closed about 5 s after starting when Craft in combat or Map in combat was on (Convergence's Erd-Tools changes the same checks). Both now work together, and the Item Shop opens with Convergence too.
+- Fixed: with Reforged the Item Shop sold only "Depleted" spirit ashes; Reforged's real ashes are sold now at the level you choose. Spirit ash HUD rows show the ash's own name with Reforged and Convergence.
+- Changed: NPC Spawner 1.2.2-beta built in: a spawned Starscourge Radahn comes down from his meteor leap instead of vanishing, a spawned Tibia Mariner no longer teleports again and again, and cleaner list names.
+
+## r161
+
+- Fixed: a crash while the game closes (now and then, in ntdll). Elden Ring frees some of its own file objects through the wrong allocator at shutdown; NativeTweaks skips those frees only while the game is closing.
+- Fixed: Enemies stay dead no longer shows the dead enemies for a moment after resting, and resting or passing time no longer keeps the screen black for several seconds.
+- Changed: Enemy chase distance (%) also makes enemies remember you that much longer once they lose sight of you, so they no longer give up halfway. 100 % is as in the game.
+- Changed: Torrent anywhere, Craft in combat, Enemies stay dead, Enemy chase distance (%), Great Rune without Rune Arc and Item pickup radius (%) are no longer beta (tested by hand in game).
+
+## r159
+
+- Changed: Spirit Ashes: Same ash again is now Item of a summoned ash: Dismisses it (default), Summons it again, or Game decides. With Game decides, Elden Ring Reforged's Spirit Fury and Lord of Ashes' Desummon work with Several ashes at once (tested in game). In Reforged the fury costs twice the ash's FP, so with a low maximum FP its item shows grey.
+- Added: Most regular ashes at once and Most renowned ashes at once (0 = no limit); one more of a full kind sends one of that kind away. Nexus request.
+- Added: Extended ranges: Jump height and Jump distance (also Torrent's) get a Scale row, so they go past 500 %. Nexus request.
+- Added: DLLs\NativeTweaks.faults.log records where a crash happened, also inside other mods' DLLs (attach it to bug reports).
+- Changed: NPC Spawner built in is 1.2.1-beta: rows show health and zone, one name per row, translatable menu (Simplified Chinese included). The F11 talk menu is wider (800 px), so long rows fit.
+- Fixed: the game no longer crashes while closing after you were in the world, also with Elden Ring Reforged and other mods that replace the game's memory manager.
+- Fixed: Several ashes at once: every extra ash pays its FP (and HP) cost, and consumable ashes such as Lord of Ashes' boxes are used up for each one. Nexus report.
+- Fixed: Lord of Ashes' Desummon box dismisses its ash, also far from a Rebirth Monument with Summon anywhere.
+- Fixed: Seamless Co-op: your partner's spirit ashes no longer count as yours.
+- Fixed: Charged attacks launch / Every attack launches keep grabs; code patches put in while playing are written with the game's threads paused; patch sites check their exact bytes; saving a mod INI adds a missing key; two mods with the same INI name no longer share a settings profile; small Mod Settings menu fixes.
+
+## r158
+
+- Added: NPC Spawner built in (1.1.1-beta), off by default: turn it on in Vanilla Settings > Enemies > NPC Spawner and restart. Spawn any enemy, boss or NPC wherever you are, from F11 or right after Vanilla Settings. The standalone NpcSpawner.dll, if installed, is used instead.
+- Added: Ragdoll on death (beta), Image page: you and human characters fall limp and stay on the ground instead of fading out. Idea from Dweet and HonorKnight26's Player Ragdoll Physics (no files used).
+- Added: Keep bodies (beta), Image page: bosses and other creatures that fade or dissolve after death stay on the ground, whole. Runes, fog walls and boss events come as usual.
+- Added: Skill speed (%), Movement & Speed: weapon skills (Ashes of War) apart from normal attacks. Nexus request.
+- Added: Healing aura (HP/s), Survival: the Deathbed Dress's aura, stronger, for you and allies within 7 m. Nexus request.
+- Added: Materials found (%), Runes, Shops & Upgrades: more crafting materials from each pick-up. Nexus request.
+- Added: Craft in combat (Runes, Shops & Upgrades) and Map in combat (Map & Travel). Nexus request. Idea from Nordgaren's Erd-Tools (no code used).
+- Added: Give runes, at the end of the Runes page: type an amount and it is added to your runes.
+- Changed: Item Shop: the Tarnished Edition shop is laid out like the others (armour by set, weapons by type), and the mod also asks Steam whether your account owns the Tarnished Pack. Nexus report.
+- Fixed: Weapon effects: poison and hemorrhage no longer build up on you when you roll into an enemy.
+
+## r157
+
+- Added: F11 quick menu. Press F11 while playing for a list like a merchant's: NativeTweaks and every mod with a Mod Settings page get a row, so you can change settings without opening the System menu, and the Item Shop is there too. Key and on/off in ERNativeUI.ini ([TalkMenu]).
+- Added: Item Shop in the talk menu (F11 > Item Shop): every item you can obtain, one shop per type, base game and Shadow of the Erdtree apart (the add-on only if you own it). Armour comes one set per line, complete sets first. Removed content, test items and multiplayer items are left out.
+- Added: Item Shop settings, on a new Item Shop page and in F11 > Item Shop > Shop settings: weapon level (somber weapons follow their own scale), spirit ash level and price (0% makes everything free).
+- Added: Tarnished Edition items in a shop of their own, only if you own it.
+- Added: Recover flasks (F11 > Item Shop): a lost Flask of Crimson Tears, Cerulean Tears or Wondrous Physick comes back empty; rest at a grace to fill it with your charges.
+- Added: Free fighting on the Spirit Ashes page (built-in Multiple Spirit Ashes 1.0.4), off by default (ashes stay close to you as in the game). Boss arenas or Everywhere: ashes fight with no warp to your side cutting in, and when a fight ends, ashes left far away come back to you.
+- Changed: Damage taken (%) and Damage dealt (%), with their per-element sliders, now apply to you only: hits from humanoid NPCs and invaders are scaled too, Damage dealt no longer makes them hit harder, and attacks between NPCs or on your spirit ashes no longer change. Nexus report.
+- Changed: One-hit kills only with hits that deal damage; pushing or rolling into an enemy no longer kills it.
+- Changed: "Shop prices (%)" is now "Merchant prices (%)".
+- Changed: the mirror, level up and rebirth do not open while you are dead or with other players in your world.
+- Fixed: Weapon effects were also added to attacks that deal no damage and to rows that hit the attacker, so touching or rolling into an enemy could apply them. Nexus report.
+- Fixed: NativeTweaks could be missing from Mod Settings when the game loaded it late; Restore game defaults could close the game on some versions; Several ashes at once was only fully applied after changing a spirit ash option; a held hotkey could fire again after saving.
+- Fixed: faster start-up with many mods, and NativeTweaks.log moves to NativeTweaks.previous.log above 4 MB.
+- Known issue: with Weapon effects, poison and hemorrhage can still build up when you roll into an enemy.
+- For mod authors: the ERNativeUI fork's talk menu (F11) has a provider API; the old ERModSettingsHub_* live reload exports are no longer looked up.
+- Also in this version (r156 was not released on its own; its lines start with r156).
+- r156 Added: New Game+ poise scaling (%) (beta) on the Poise page. From NG+2 on, the game lowers enemy poise with every cycle; 0% removes that change. Nexus request.
+- r156 Added: Disable camera shake (beta) on the Camera page. Attacks, landings and events no longer shake the camera; controller vibration from them stops too. Nexus request.
+- r156 Added: Drop or discard any item (beta) on the Equipment page, except key items, Great Runes and flasks; "...key items too (beta)" adds those. Discarding an item the story needs can leave you stuck, and a flask in a quick slot keeps one. Nexus request.
+- r156 Changed: Several ashes at once (built-in Multiple Spirit Ashes 1.0.2): when you go through a boss fog gate, Ashes warp to your side sooner, and during a boss fight they have no distance limit until it is over. In other fights they no longer run back to you as soon as you move away (up to 100 m on foot); riding keeps the game's behaviour.
+- r156 Fixed: Remove enemy immunities left Gargoyles, Erdtree Avatars and about 2000 other enemies immune to poison, scarlet rot, hemorrhage, frostbite and sleep. Nexus report.
+- r156 Fixed: with Nightreign Movement for Convergence, ERNativeUI refused to start and the NativeTweaks menu was missing. Nexus report.
+- r156 Fixed: a mod that adds its own tab to the System menu can no longer take down the whole menu, Mod Settings included; if its tab cannot be installed, only that tab stays off.
+- r156 Fixed: inside a NativeTweaks category (and any mod's submenu), the previous page no longer shows faintly behind the open page. Elden Ring 1.17.1 and 1.17.2.
+- r156 For mod authors: new ERNativeUI fork export ERNativeUIFork_SetTextInputReadOnly, which turns a text box into a read-only line that shows a live value (status, counters), opens no editor and shows no Edit key.
+
+## r155
+
+- Added: the complete built-in Multiple Spirit Ashes on Elden Ring 1.17 and the Japanese 1.17.1. Before, it was partly active on 1.17 and off on the Japanese 1.17.1. Only checked without running the game on these two.
+
+## r154
+
+- Added: Elden Ring 1.17 (2.7.0.0), where the menu did not load. 1.17 has not been played with this mod yet: it was only checked without running the game, so it is less tested than the other versions. Custom tabs for other mods stay unavailable on 1.17.
+- Fixed: very high Enemy or Boss health left the health bar almost empty on a character at full health. The game stops health at 524287; the bar now shows full, and the help of Boss health mentions the limit. Nexus report.
+- Fixed: Enemy health and Boss health both very high could exceed what the game can store. Enemy rows now stop at that limit too.
+- Fixed: low Shop prices made items vanish from shops, because the game hides anything that costs less than it sells for. Items now stop at their sell price, so they stay on sale, and 0% only makes free what cannot be sold. Nexus report.
+
 ## r153
 
 - Changed: Boss health goes up to 2000% (x20) without Extended ranges (it stopped at 1000%). Nexus request.
