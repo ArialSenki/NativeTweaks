@@ -171,6 +171,8 @@ void tone(bool on) {
     if (g_sound.load(std::memory_order_relaxed)) Beep(on ? 880 : 440, 70);
 }
 
+thread_local bool t_running = false;
+
 void run(const Binding& binding) {
     if (binding.kind == ActionKind::profile) {
         const bool ok = g_target.load_profile && g_target.load_profile(binding.target);
@@ -207,7 +209,10 @@ void run(const Binding& binding) {
         wanted = current + binding.value;
     }
     int applied = current;
-    if (!g_target.set(binding.target, wanted, applied)) return;
+    t_running = true;
+    const bool set = g_target.set(binding.target, wanted, applied);
+    t_running = false;
+    if (!set) return;
     logf(L"Hotkeys: %s set %s to %d.", binding.text, binding.target, applied);
     // Buttons (Dismiss all, Open mirror...) act and fall back to 0, so a
     // toggle reports what was asked, not the value left behind.
@@ -219,7 +224,9 @@ void run(const Binding& binding) {
 constexpr ULONGLONG kConfigCheckMs = 1000;
 
 DWORD WINAPI worker(void*) noexcept {
-    std::vector<Chord> held;
+    // Keys (not chords) already down: releasing Ctrl before F5 must not fire
+    // a plain F5 binding as well (audit 5-12 b).
+    std::vector<decltype(Chord::key)> held;
     std::vector<Binding> bindings;
     unsigned bindings_version = ~0u;
     ULONGLONG next_config_check{};
@@ -248,12 +255,14 @@ DWORD WINAPI worker(void*) noexcept {
                 continue;
             }
             const std::uint8_t mods = current_modifiers();
-            std::vector<Chord> now;
+            // Win+F1 and other system shortcuts are not ours.
+            const bool windows_key = (GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000);
+            std::vector<decltype(Chord::key)> now;
             for (const Binding& binding : bindings) {
                 if (!(GetAsyncKeyState(binding.chord.key) & 0x8000)) continue;
-                if (binding.chord.modifiers != mods) continue;
-                now.push_back(binding.chord);
-                if (std::find(held.begin(), held.end(), binding.chord) != held.end()) continue;
+                const bool was_down = std::find(held.begin(), held.end(), binding.chord.key) != held.end();
+                if (std::find(now.begin(), now.end(), binding.chord.key) == now.end()) now.push_back(binding.chord.key);
+                if (was_down || windows_key || binding.chord.modifiers != mods) continue;
                 run(binding);
             }
             held.swap(now);
@@ -382,5 +391,7 @@ std::wstring hotkey_for(std::wstring_view option_key) {
     ReleaseSRWLockShared(&g_lock);
     return result;
 }
+
+bool running_on_this_thread() noexcept { return t_running; }
 
 } // namespace hotkeys

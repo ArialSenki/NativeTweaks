@@ -2,6 +2,14 @@
 
 Same entries as the [Nexus page](https://www.nexusmods.com/eldenring/mods/11339). Newest first.
 
+## r165
+
+- Added (beta): open the game's own screens from the menu, anywhere: storage chest, upgrade spirit ashes, Ashes of War, Wondrous Physick, allot flasks, smithing, spells, Great Rune, garments and remembrances. Also pass time to morning, noon or night, flask upgrades for Golden Seeds and Sacred Tears, and all gestures at once with a single notice. One switch, New screens (beta) on the Map & Travel page, turns them all off.
+- Changed: ten profile slots instead of five. Built-in Multiple Spirit Ashes is now 1.0.7.
+- Fixed: turning Permanent self buffs or Permanent weapon buffs off now really ends the buffs you already have; in r164 some of them still lasted forever. Nexus report.
+- Fixed: spirit ashes stopped following you for the rest of the session after one failed warp (a lift, a teleport trap).
+- Fixed: hotkeys with Ctrl could also run the plain key's hotkey; loading a profile with Extended ranges on could multiply its values; an INI template with a huge range closed the game at start.
+
 ## r164
 
 - Fixed: turning Permanent weapon buffs or Permanent self buffs off now also ends the buffs you already have: they run for their normal length and wear off, instead of lasting until you fast travel or reload. This covers your own character; buffs already on allies stay until a reload. Nexus report.
