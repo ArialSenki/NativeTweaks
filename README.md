@@ -9,6 +9,13 @@ It also adds entries to the ERNativeUI talk menu (F11): an **Item Shop** with ev
 
 Supported game versions: 2.7.0.0 (1.17), 2.7.1.0 (1.17.1), 2.7.2.0 (1.17.2), Japanese 2.7.1.1 and 2.7.2.1, PC. Offline only, with Easy Anti-Cheat disabled.
 
+## Download
+
+- [Nexus Mods](https://www.nexusmods.com/eldenring/mods/11339?tab=files): standard and compatibility downloads.
+- [GitHub releases](https://github.com/ArialSenki/NativeTweaks/releases): downloads, tagged source and release notes. See also the [changelog](CHANGELOG.md).
+
+NativeTweaks includes Multiple Spirit Ashes. Install [the standalone mod](https://github.com/ArialSenki/MultipleSpiritAshes) if you want that feature without NativeTweaks. If the standalone DLL is loaded alongside NativeTweaks, the built-in copy stays off.
+
 Player documentation (installation for MO2, Mod Engine 3, Mod Engine 2 and Elden Mod Loader; every option) is the `README.txt` shipped in each release archive. The work log is [`PROGRESS.md`](PROGRESS.md) (in Spanish).
 
 ## Layout
