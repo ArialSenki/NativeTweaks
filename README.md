@@ -1,5 +1,9 @@
 # NativeTweaks
 
+**NativeTweaks r165** · [Download ZIP](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165.zip) · [Compatibility ZIP](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165-Compatibility.zip) · [Source](https://github.com/ArialSenki/NativeTweaks/tree/r165) · [Release notes](https://github.com/ArialSenki/NativeTweaks/releases/tag/r165) · [Nexus Mods](https://www.nexusmods.com/eldenring/mods/11339?tab=files)
+
+For a complete source checkout, use `git clone --recurse-submodules --branch r165 https://github.com/ArialSenki/NativeTweaks.git`. This includes [Multiple Spirit Ashes 1.0.7](https://github.com/ArialSenki/MultipleSpiritAshes/tree/v1.0.7). [ERNativeUI](https://github.com/ArialSenki/ERNativeUI/tree/nativetweaks) is maintained separately.
+
 An Elden Ring mod DLL that adds a native **NativeTweaks** tab to the game's System menu, through a fork of [ERNativeUI](https://github.com/Flammrock/ERNativeUI). The tab holds two things:
 
 - **Vanilla Settings**: more than 180 options for Elden Ring itself, grouped in pages (survival, equipment, resources, movement, defense, Torrent, damage, poise, status effects, spirit ashes, runes and shops, map, world, camera, image, display, interface, item shop). They apply at once and are saved in `NativeTweaks.ini`.
