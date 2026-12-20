@@ -1,0 +1,49 @@
+name: Bug report / Informar de un problema
+description: Help me reproduce a problem with NativeTweaks.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. You can write in English or Spanish. Puedes escribir en español.
+        [Setup and troubleshooting](https://github.com/ArialSenki/NativeTweaks/blob/main/README.md#install-and-configure) · [Guía en español](https://github.com/ArialSenki/NativeTweaks/blob/main/README.es.md) · [Existing reports / Incidencias](https://github.com/ArialSenki/NativeTweaks/issues)
+
+        Please keep private paths, keys, saves and crash dumps out of this public report.
+        Evita publicar rutas personales, claves, partidas y volcados de memoria.
+  - type: input
+    id: version
+    attributes:
+      label: Mod and version / Mod y versión
+      placeholder: r165, standard or Compatibility
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game build and platform / Versión del juego y plataforma
+      placeholder: Elden Ring 1.17.2, Steam, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: loader
+    attributes:
+      label: Loader and version / Cargador y versión
+      placeholder: MO2 Revamped, Mod Engine or another loader
+  - type: textarea
+    id: setup
+    attributes:
+      label: Setting or menu / Ajuste o menú
+      description: Which page or INI key did you change? Mention any other mod that edits the same setting.
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps and result / Pasos y resultado
+      description: What did you do, what did you expect and what happened? ¿Qué hiciste, qué esperabas y qué pasó?
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Relevant log lines / Líneas del registro
+      description: Optional. Review the excerpt first. Opcional. Revisa el fragmento antes de enviarlo.
+      render: text
