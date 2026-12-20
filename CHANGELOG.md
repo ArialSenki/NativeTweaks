@@ -1,6 +1,8 @@
 # Changelog
 
-Same entries as the [Nexus page](https://www.nexusmods.com/eldenring/mods/11339). Newest first.
+[Download history and source](HISTORY.md) · [Nexus changelog](https://www.nexusmods.com/eldenring/mods/11339?tab=logs)
+
+These are the player-facing changes. The [full history](HISTORY.md#nativetweaks) also lists the first r96 package, the r123 legacy menu files and the r128 SDK.
 
 ## r165
 
@@ -37,6 +39,11 @@ Same entries as the [Nexus page](https://www.nexusmods.com/eldenring/mods/11339)
 - Fixed: Enemies stay dead no longer shows the dead enemies for a moment after resting, and resting or passing time no longer keeps the screen black for several seconds.
 - Changed: Enemy chase distance (%) also makes enemies remember you that much longer once they lose sight of you, so they no longer give up halfway. 100 % is as in the game.
 - Changed: Torrent anywhere, Craft in combat, Enemies stay dead, Enemy chase distance (%), Great Rune without Rune Arc and Item pickup radius (%) are no longer beta (tested by hand in game).
+
+## r160
+
+- Added experimental **Torrent anywhere**. The whistle can call Torrent in places that usually block riding, including caves and legacy dungeons. The Grand Archives and vswarte’s fromsoftware-rs are credited in the original download for the ride module reference.
+- If the game crashes while closing on r159 or r160, see [r161](#r161).
 
 ## r159
 

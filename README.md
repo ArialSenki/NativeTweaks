@@ -1,6 +1,6 @@
 # NativeTweaks
 
-**[Download r165](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165.zip)** · [Compatibility ZIP](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165-Compatibility.zip) · [Español](README.es.md) · [History](HISTORY.md) · [For mod authors](#for-mod-authors)
+**[Download r165](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165.zip)** · [Compatibility ZIP](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165-Compatibility.zip) · [Full source ZIP](https://github.com/ArialSenki/NativeTweaks/archive/refs/heads/source/with-npc-spawner.zip) · [All 36 versions](HISTORY.md) · [For mod authors](#for-mod-authors)
 
 Change Elden Ring settings and edit mod INIs without leaving the game. Open **System → NativeTweaks** for the settings or press **F11** for the Item Shop and Recover flasks. The menu uses [my fork](https://github.com/ArialSenki/ERNativeUI/tree/nativetweaks) of [Flammrock’s ERNativeUI](https://github.com/Flammrock/ERNativeUI).
 
@@ -22,11 +22,28 @@ The DLLs are identical in both r165 archives. Compatibility sets `HudRows = 0` u
 3. Open **System → NativeTweaks**. Vanilla Settings has over 180 options for combat, equipment, movement, camera, spirit ashes and more. Changes are saved to `NativeTweaks.ini`.
 4. A DLL with a matching INI gets its own settings page. Mods that implement the live reload API can apply changes immediately. Others may need a restart.
 
-**Multiple Spirit Ashes is included.** You can use the [standalone mod](https://github.com/ArialSenki/MultipleSpiritAshes) if you only want summons. Loading its DLL disables the integrated copy.
+### Built-in mods
+
+| In r165 | How to use it |
+| --- | --- |
+| [Multiple Spirit Ashes 1.0.7](https://github.com/ArialSenki/MultipleSpiritAshes) | Enabled by default. Try summoning two different ashes. The standalone DLL takes priority if you load it. |
+| [NPC Spawner 1.2.2-beta](https://github.com/ArialSenki/NpcSpawner) | Off by default. Turn it on in **Vanilla Settings → Enemies → NPC Spawner**, restart the game and open **F11 → NPC Spawner**. Its settings are in `DLLs\NpcSpawner.ini`. |
+
+If you already use the standalone NPC Spawner, keep the built-in option off. Load `ERNativeUI.dll` → `NpcSpawner.dll` → `NativeTweaks.dll` so the spawner can register its menu.
+
+### Troubleshooting and removal
+
+If the NativeTweaks tab is missing, check which copies of both DLLs your loader selected. Older versions can show the same number in Windows. [Compare your ERNativeUI hash](https://github.com/ArialSenki/ERNativeUI/blob/main/HISTORY.md#bundled-with-nativetweaks) with the one for your release. If F11 works but a specific page is missing, check the load order above.
 
 To uninstall, disable the mod or remove the files you added. Keep a shared UI library if another mod still needs it. Items already acquired or changes saved by the game can remain. Restore your backup if needed.
 
 [Report a problem](https://github.com/ArialSenki/NativeTweaks/issues) with the game build, mod version, loader, load order and steps. Remove personal details from log excerpts.
+
+## Which source should I download?
+
+**[Browse the r165 source with both mods](https://github.com/ArialSenki/NativeTweaks/tree/source/with-npc-spawner)** · [Download as ZIP](https://github.com/ArialSenki/NativeTweaks/archive/refs/heads/source/with-npc-spawner.zip) · [Earlier builds and component versions](HISTORY.md#source-with-both-mods)
+
+I keep the original `main` branch and `r165` tag for the C++ project with a Spirit Ashes submodule. The source ZIP from those two views leaves the submodule empty. For the build that includes NPC Spawner, choose `source/with-npc-spawner` in the branch menu before clicking **Code → Download ZIP**, or use the link above. That copy includes the Rust projects, build settings and notices.
 
 ## Layout
 
@@ -41,28 +58,30 @@ To uninstall, disable the mod or remove the files you added. Keep a shared UI li
 
 ## For mod authors
 
-- [`docs/INI_TEMPLATE_FOR_MODDERS.md`](docs/INI_TEMPLATE_FOR_MODDERS.md) and [`docs/INI_TEMPLATE_GUIDE.txt`](docs/INI_TEMPLATE_GUIDE.txt): describe an INI so its page shows proper toggles, sliders and lists.
-- [`docs/LIVE_RELOAD_API_V1.md`](docs/LIVE_RELOAD_API_V1.md) and [`docs/LIVE_RELOAD_GUIDE.md`](docs/LIVE_RELOAD_GUIDE.md): the optional `NativeTweaks_RequestReloadV1` / `NativeTweaks_GetReloadStatusV1` exports that let NativeTweaks apply saved values without a restart.
-- Your own native pages: register them with ERNativeUI directly (its public API); the old ERMS provider proposal is kept in `docs/historico/`.
-- The ERNativeUI fork's own API (talk menu, text inputs, live texts) is documented in the fork, [fork API](https://github.com/ArialSenki/ERNativeUI/blob/nativetweaks/docs/fork/api.md).
+- Start with the [INI template](docs/INI_TEMPLATE_FOR_MODDERS.md) and [field guide](docs/INI_TEMPLATE_GUIDE.txt) to give a setting a readable name, slider or list.
+- The [live reload API](docs/LIVE_RELOAD_API_V1.md) and [implementation guide](docs/LIVE_RELOAD_GUIDE.md) explain how `NativeTweaks_RequestReloadV1` and `NativeTweaks_GetReloadStatusV1` can apply saved settings without a restart.
+- Register custom native pages with ERNativeUI. My [fork API](https://github.com/ArialSenki/ERNativeUI/blob/nativetweaks/docs/fork/api.md) covers the talk menu, text input and live text. The earlier ERMS provider proposal is in [the archive](docs/historico).
 
 ## Build
 
-For a complete source checkout, use `git clone --recurse-submodules --branch r165 https://github.com/ArialSenki/NativeTweaks.git`. This includes [Multiple Spirit Ashes 1.0.7](https://github.com/ArialSenki/MultipleSpiritAshes/tree/v1.0.7). [ERNativeUI](https://github.com/ArialSenki/ERNativeUI/tree/nativetweaks) is maintained separately.
-
-Windows x64, MSVC (Visual Studio 2022 Build Tools) and Rust (for `msa/`), CMake 3.24 or newer.
+On Windows x64, install Visual Studio 2022 with the C++ build tools, CMake 3.24 or newer and Rust for `x86_64-pc-windows-msvc`. To build r165 with both mods, start in a short path and run these commands in PowerShell.
 
 ```powershell
-cmake -S . -B build-nativetweaks-msvc -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
-cmake --build build-nativetweaks-msvc
+git clone --branch source/with-npc-spawner https://github.com/ArialSenki/NativeTweaks.git
+cd NativeTweaks
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DNT_MSA_TARGET_DIR="$PWD\build-rust"
+cmake --build build --config Release
+.\tests\build_tests.cmd
 ```
 
-The Rust library is built by `msa\build.cmd` into `-DNT_MSA_TARGET_DIR` (default `%LOCALAPPDATA%\NativeTweaks-msa-build`). Give every checkout or worktree its own target folder: Cargo decides by path whether the library is up to date, and a shared folder can link another checkout's code. Release builds also write `NativeTweaks.pdb` (only its file name is stored in the DLL).
+The result is `build\Release\NativeTweaks.dll`. Keep a separate Rust target folder per checkout so Cargo picks up the right library. Release builds also write `NativeTweaks.pdb`. [ERNativeUI](https://github.com/ArialSenki/ERNativeUI/tree/nativetweaks) is built separately.
 
-Tests: `msa\build.cmd test` (needs the game executables of each supported version, see `msa/src/hud.rs`) and the ERNativeUI fork's own CTest suite.
+For the original r165 tag without the integrated NPC Spawner build, use `git clone --recurse-submodules --branch r165 https://github.com/ArialSenki/NativeTweaks.git`. This pulls [Multiple Spirit Ashes 1.0.7](https://github.com/ArialSenki/MultipleSpiritAshes/tree/v1.0.7). The Rust tests in `msa\build.cmd test` use local game files for some checks. The ERNativeUI fork has its own CTest suite.
 
-## Licences
+## Credits and licenses
 
 - NativeTweaks source · [MIT](LICENSE)
-- ERNativeUI headers · [MIT](third_party/ERNativeUI/LICENSE.txt)
+- Flammrock’s ERNativeUI headers · [MIT](third_party/ERNativeUI/LICENSE.txt)
 - Multiple Spirit Ashes · [Third-party notices](https://github.com/ArialSenki/MultipleSpiritAshes/blob/v1.0.7/THIRD-PARTY-NOTICES.txt)
+- NPC Spawner · [Third-party notices](https://github.com/ArialSenki/NpcSpawner/blob/main/mod/THIRD-PARTY-NOTICES.txt)
+- [Credits and third-party licenses included with r165](https://github.com/ArialSenki/NativeTweaks/blob/source/with-npc-spawner/THIRD_PARTY_NOTICES.txt)
