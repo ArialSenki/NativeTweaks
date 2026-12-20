@@ -10,6 +10,8 @@ This is the Windows source for the NativeTweaks DLL with both built-in mods. You
 | Multiple Spirit Ashes 1.0.7 | [Rust](msa/src) | Built-in summoning features |
 | NPC Spawner 1.2.2-beta | [Rust](npc/mod/src) | Built-in spawner, enabled by the `npc-spawner` feature |
 
+The archived NPC Spawner notices retain the heading `1.0.0-beta`. The [build manifest](npc/mod/Cargo.toml) and the original r165 DLL identify `1.2.2-beta`. [Check the components in earlier versions](https://github.com/ArialSenki/NativeTweaks/blob/main/HISTORY.md#source-with-both-mods) if you need to match an older download.
+
 ## Build on Windows x64
 
 Use Visual Studio 2022 with the C++ build tools, CMake 3.24 or newer and Rust for `x86_64-pc-windows-msvc`. Cargo needs access to its registry dependencies on the first build. Use a short checkout path.
@@ -21,6 +23,8 @@ cmake --build build --config Release
 ```
 
 The output is `build\Release\NativeTweaks.dll`. [The build script](msa/build.cmd) enables NPC Spawner and uses the matching [Cargo lockfile](msa/Cargo.lock). The two Rust projects share the same [fromsoftware-rs crates](msa/vendor/fromsoftware-rs). Their paths are relative to this tree. Rebuilding with a different compiler or checkout path can produce a different file hash.
+
+I built this tree in Release mode on Windows and ran the C++ tests and the Rust library tests. The checks cover hotkeys, shop items, buff handling and both Rust components. Some game data tests use local files. The extra Steam executable sample was unavailable. I haven’t tested the rebuilt DLL in a live game session.
 
 ## Running the mod
 
