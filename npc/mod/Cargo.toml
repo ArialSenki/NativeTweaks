@@ -1,6 +1,6 @@
 [package]
 name = "npc-spawner"
-version = "1.2.1-beta"
+version = "1.2.2-beta"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false

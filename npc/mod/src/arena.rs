@@ -106,6 +106,14 @@ pub struct Spawned {
     /// the memory is readable) made the game slow with a few humans.
     mask_read: Option<Instant>,
     mask_tries: u8,
+    /// What its map's events would do for it (bossfix).
+    fix: crate::bossfix::BossFix,
+    /// A leap out of sight its map's event finishes (Radahn's meteor).
+    leap: crate::bossfix::LeapState,
+    /// Where it was when the leap started.
+    leap_from: [f32; 3],
+    /// When its map's SpEffects (bossfix::Marker) were last checked.
+    marker_checked: Option<Instant>,
 }
 
 const MASK_EVERY: Duration = Duration::from_millis(500);
@@ -535,6 +543,10 @@ impl Arena {
             alive_mask: None,
             mask_read: None,
             mask_tries: 0,
+            fix: crate::bossfix::for_model(chr.character_id as i32),
+            leap: Default::default(),
+            leap_from: req.pos,
+            marker_checked: None,
         };
         if cfg.research && self.probes_done < 2 {
             self.probes_done += 1;
@@ -696,6 +708,77 @@ impl Arena {
     /// player, so its AI walks after the player when it has no target. One
     /// left beyond `distance` is only moved while it is behind the player (out
     /// of sight), never in front of the player's eyes.
+    /// Does for the spawned bosses what their map's events would (bossfix):
+    /// Radahn's meteor leap comes down again, the Tibia Mariner gets the
+    /// SpEffect that spaces out his teleports.
+    pub fn boss_fixes(&mut self, world: &mut WorldChrMan, player: &PlayerView) {
+        use crate::bossfix::{lands_on_player, missing_marker, LeapStep};
+        let now = Instant::now();
+        let mut lines = Vec::new();
+        for s in self.spawned.iter_mut() {
+            if s.dead || (s.fix.leap.is_none() && s.fix.marker.is_none()) {
+                continue;
+            }
+            let Some(chr) = world.chr_ins_by_handle_mut(&s.handle) else { continue };
+            if chr.modules.data.hp <= 0 {
+                continue;
+            }
+            if let Some(m) = s.fix.marker {
+                if s.marker_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                    s.marker_checked = Some(now);
+                    let missing = {
+                        let fx = chr.special_effect.as_ref();
+                        missing_marker(&m, |id| fx.entries().any(|e| e.param_id == id))
+                    };
+                    if let Some(id) = missing {
+                        chr.apply_speffect(id, true);
+                        lines.push(format!("npc {}: given SpEffect {id} (its map's, spaces out its teleports)", s.template.npc_param_id));
+                    }
+                }
+            }
+            let Some(leap) = s.fix.leap else { continue };
+            let has = chr.special_effect.as_ref().entries().any(|e| e.param_id == leap.trigger);
+            match s.leap.step(has, now, leap.delay) {
+                LeapStep::Nothing => {}
+                LeapStep::Started => {
+                    s.leap_from = pos_of(chr);
+                    chr.debug_flags.set_character_disabled(true);
+                    // Held at once (apply holds it every frame while airborne).
+                    chr.debug_flags.set_disabled_updates(true);
+                    lines.push(format!(
+                        "npc {}: leap (SpEffect {}) at {:?}, comes down in {:.1} s",
+                        s.template.npc_param_id,
+                        leap.trigger,
+                        s.leap_from,
+                        leap.delay.as_secs_f32()
+                    ));
+                }
+                LeapStep::Land => {
+                    let on_player = lands_on_player(s.cfg.team);
+                    let to = if on_player { player.pos } else { s.leap_from };
+                    let yaw = if on_player { formation::yaw_towards(s.leap_from, player.pos) } else { s.spawn_yaw };
+                    teleport(chr, to);
+                    set_yaw(chr, yaw);
+                    chr.debug_flags.set_character_disabled(false);
+                    chr.debug_flags.set_disabled_updates(s.cfg.ai == AiMode::Paused);
+                    chr.modules.event.request_animation_id = leap.land_anim;
+                    if leap.land_speffect > 0 {
+                        chr.apply_speffect(leap.land_speffect, true);
+                    }
+                    lines.push(format!(
+                        "npc {}: comes down {} at {to:?} (animation {})",
+                        s.template.npc_param_id,
+                        if on_player { "on the player" } else { "where it jumped" },
+                        leap.land_anim
+                    ));
+                }
+            }
+        }
+        for l in lines {
+            log(l);
+        }
+    }
+
     pub fn follow(&mut self, world: &mut WorldChrMan, player: &PlayerView, distance: f32) {
         if distance <= 0.0 {
             return;
@@ -1505,7 +1588,9 @@ impl Arena {
 
 fn apply(chr: &mut ChrIns, s: &Spawned) {
     let f = &mut chr.debug_flags;
-    f.set_disabled_updates(s.cfg.ai == AiMode::Paused);
+    // Out of sight in a leap: held as its map's event holds it (no AI, no
+    // animation) until it comes down.
+    f.set_disabled_updates(s.cfg.ai == AiMode::Paused || s.leap.airborne());
     let still = s.cfg.ai == AiMode::Still;
     f.set_disabled_movement(still);
     f.set_disabled_secondary_actions(still);

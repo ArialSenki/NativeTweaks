@@ -23,6 +23,7 @@
 //! Log: NpcSpawner.log next to the DLL (MO2: overwrite\DLLs).
 
 pub mod arena;
+pub mod bossfix;
 mod buddy;
 pub mod catalog;
 pub mod config;
@@ -730,6 +731,7 @@ fn frame_inner() {
     st.arena.probe_tick(world, local_offset);
     if !st.arena.spawned.is_empty() {
         let cfg_now = current_config();
+        st.arena.boss_fixes(world, &view);
         st.arena.follow(world, &view, cfg_now.follow_distance);
         st.arena.buddy_ai(world, cfg_now.buddy_ai);
         buddy::set(cfg_now.buddy_ai);

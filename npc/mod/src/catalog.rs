@@ -989,25 +989,25 @@ pub fn search(query: &str, max: usize, filter: Filter) -> (Vec<Hit>, usize) {
 // name adds as short qualifiers after it: "Dryleaf Dane (North Church of the
 // Bud)". Only the text shown changes; the search still reads both names.
 
-/// A qualifier after a name: "(Boss)", "[Boss]" or " - Castle Ensis".
+/// A qualifier after a name: "(Boss)" or " - Castle Ensis". Square
+/// brackets in the community names ("[Boss]", "[Spirit Summon]") are read as
+/// parentheses: in a row only the tag is in brackets ("[boss] ...").
 #[derive(Clone, Debug, PartialEq)]
 enum Qual {
     Paren(String),
-    Bracket(String),
     Dash(String),
 }
 
 impl Qual {
     fn text(&self) -> &str {
         match self {
-            Qual::Paren(t) | Qual::Bracket(t) | Qual::Dash(t) => t,
+            Qual::Paren(t) | Qual::Dash(t) => t,
         }
     }
 
     fn with_text(&self, t: String) -> Qual {
         match self {
             Qual::Paren(_) => Qual::Paren(t),
-            Qual::Bracket(_) => Qual::Bracket(t),
             Qual::Dash(_) => Qual::Dash(t),
         }
     }
@@ -1015,7 +1015,6 @@ impl Qual {
     fn render(&self) -> String {
         match self {
             Qual::Paren(t) => format!(" ({t})"),
-            Qual::Bracket(t) => format!(" [{t}]"),
             Qual::Dash(t) => format!(" - {t}"),
         }
     }
@@ -1030,6 +1029,20 @@ fn parse_quals(s: &str) -> Option<Vec<Qual>> {
         let (open, close) = match rest.as_bytes()[0] {
             b'(' => ('(', ')'),
             b'[' => ('[', ']'),
+            // "{Godskin Duo)": a typo of the community names.
+            b'{' => ('{', ')'),
+            // "-Passive Battle State-": the game's way to mark a state.
+            b'-' if rest.len() > 2 && !rest[1..].starts_with([' ', '-']) => {
+                let body = &rest[1..];
+                let end = body.find('-').filter(|i| body[i + 1..].is_empty() || body[i + 1..].starts_with(' '))?;
+                let t = body[..end].trim();
+                if t.is_empty() {
+                    return None;
+                }
+                out.push(Qual::Paren(t.to_string()));
+                rest = body[end + 1..].trim_start();
+                continue;
+            }
             b'-' if rest.starts_with("- ") => {
                 // Up to the next qualifier.
                 let body = &rest[2..];
@@ -1047,9 +1060,9 @@ fn parse_quals(s: &str) -> Option<Vec<Qual>> {
         let mut depth = 0;
         let mut end = None;
         for (i, c) in rest.char_indices() {
-            if c == open {
+            if c == open || (open == '{' && c == '(') {
                 depth += 1;
-            } else if c == close {
+            } else if c == close || (open == '{' && c == '}') {
                 depth -= 1;
                 if depth == 0 {
                     end = Some(i);
@@ -1060,7 +1073,7 @@ fn parse_quals(s: &str) -> Option<Vec<Qual>> {
         let end = end?;
         let t = rest[1..end].trim();
         if !t.is_empty() {
-            out.push(if open == '(' { Qual::Paren(t.to_string()) } else { Qual::Bracket(t.to_string()) });
+            out.push(Qual::Paren(t.to_string()));
         }
         rest = rest[end + 1..].trim_start();
     }
@@ -1069,17 +1082,30 @@ fn parse_quals(s: &str) -> Option<Vec<Qual>> {
 
 /// A name and its qualifiers: "Wandering Noble (Gravesite Plain) - Castle
 /// Ensis" is "Wandering Noble" and two qualifiers. Names without any keep
-/// everything as the name.
+/// everything as the name. Bracketed words before the name ("[Spirit
+/// Summon] Mimic Tear") are qualifiers too, put first.
 fn split_name(s: &str) -> (&str, Vec<Qual>) {
+    let mut lead = Vec::new();
+    let mut s = s;
+    while let Some(r) = s.strip_prefix('[') {
+        let Some(end) = r.find(']') else { break };
+        let (t, rest) = (r[..end].trim(), r[end + 1..].trim_start());
+        if t.is_empty() || t.contains('[') || rest.is_empty() {
+            break;
+        }
+        lead.push(Qual::Paren(t.to_string()));
+        s = rest;
+    }
     for (i, _) in s.char_indices() {
         let r = &s[i..];
-        if i > 0 && (r.starts_with(" (") || r.starts_with(" [") || r.starts_with(" - ")) {
+        if i > 0 && [" (", " [", " {", " -"].iter().any(|m| r.starts_with(m)) {
             if let Some(q) = parse_quals(r) {
-                return (&s[..i], q);
+                lead.extend(q);
+                return (&s[..i], lead);
             }
         }
     }
-    (s, Vec::new())
+    (s, lead)
 }
 
 /// Words of a name, folded, without punctuation and "'s" ("Malenia's" is
@@ -1110,10 +1136,25 @@ fn same_words(a: &str, b: &str) -> bool {
     words(a).iter().all(|w| wb.contains(w) || wb.iter().any(|v| close(w, v)))
 }
 
-/// Folded zone and area names, to tell a place qualifier.
+/// The parts of a zone's name: "Siofra River / Nokron" is "Siofra River"
+/// and "Nokron"; "Leyndell, Royal Capital" is "Leyndell" and "Royal
+/// Capital".
+fn zone_parts(z: &str) -> impl Iterator<Item = &str> {
+    z.split([',', '/']).flat_map(|p| p.split(" - ")).map(str::trim).filter(|p| !p.is_empty())
+}
+
+/// Folded zone and area names (and the parts of a zone's name), to tell a
+/// place qualifier.
 fn place_names() -> &'static std::collections::HashSet<String> {
     static P: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
-    P.get_or_init(|| zones().iter().map(|z| fold(z.name)).chain(areas().iter().map(|a| fold(a))).collect())
+    P.get_or_init(|| {
+        zones()
+            .iter()
+            .flat_map(|z| std::iter::once(z.name).chain(zone_parts(z.name)))
+            .map(fold)
+            .chain(areas().iter().map(|a| fold(a)))
+            .collect()
+    })
 }
 
 /// "Gravesite Plain", "Southwest Gravesite Plain": a region the game's maps
@@ -1166,9 +1207,19 @@ fn simplify_places(core: &str, quals: Vec<Qual>, tag: &str, zone: Option<&str>) 
     let mut place: Vec<bool> = Vec::new();
     for x in quals {
         let mut t = x.text().to_string();
-        // The name inside its own qualifier.
-        if !core_f.is_empty() {
-            if let Some(i) = fold(&t).find(&core_f) {
+        // The name inside its own qualifier ("Phase 2 X"), as whole words:
+        // not inside a longer word or a place named after it ("(Lamenter's
+        // Gaol)" of "Lamenter" is a place, not "'s Gaol").
+        if !core_f.is_empty() && !is_region(&t) {
+            let ft = fold(&t);
+            // (Chinese and Japanese text has no spaces between words.)
+            let letter = |c: char| c.is_alphanumeric() && (c as u32) < 0x2E80;
+            let whole = |i: usize| {
+                let before = ft[..i].chars().next_back();
+                let after = ft[i + core_f.len()..].chars().next();
+                !before.is_some_and(letter) && !after.is_some_and(|c| letter(c) || c == '\'' || c == '’')
+            };
+            if let Some(i) = ft.find(&core_f).filter(|i| whole(*i)) {
                 let cut: String = t.chars().take(fold(&t)[..i].chars().count()).collect();
                 let after: String = t.chars().skip(cut.chars().count() + core_f.chars().count()).collect();
                 t = format!("{} {}", cut.trim(), after.trim())
@@ -1209,16 +1260,27 @@ fn simplify_places(core: &str, quals: Vec<Qual>, tag: &str, zone: Option<&str>) 
         "invader" => &["invader"],
         "NPC" => &["npc"],
         "ally" => &["co-op"],
+        "spirit" => &["spirit summon", "spirit ash", "spirit"],
         _ => &[],
     };
     // The zone in any form ("Leyndell - Royal Capital" is "Leyndell, Royal
-    // Capital").
-    let zone = zone.map(words);
+    // Capital"), or a part of it: "(Siofra River)" in a row whose zone is
+    // "Siofra River / Nokron".
+    let zone_names: Vec<String> = zone.map_or(Vec::new(), |z| std::iter::once(z).chain(zone_parts(z)).map(fold).collect());
+    let zone: Vec<_> = zone_names.iter().map(|z| words(z)).collect();
     let mut out: Vec<Qual> = Vec::new();
     let mut places = false;
-    for (x, is_place) in q.into_iter().zip(place) {
+    for (mut x, is_place) in q.into_iter().zip(place) {
+        // "(Gael Tunnel Boss)" in a row whose zone is "Gael Tunnel":
+        // "(Boss)".
+        let ft = fold(x.text());
+        if let Some(rest) = zone_names.iter().find_map(|z| ft.strip_prefix(&format!("{z} "))) {
+            let n = rest.chars().count();
+            let t: String = x.text().chars().skip(x.text().chars().count() - n).collect();
+            x = x.with_text(t.trim().to_string());
+        }
         let f = fold(x.text());
-        if said_by_tag.contains(&f.as_str()) || zone.as_ref() == Some(&words(x.text())) {
+        if said_by_tag.contains(&f.as_str()) || zone.contains(&words(x.text())) {
             continue;
         }
         if !out.iter().any(|o| fold(o.text()) == f) {
@@ -1229,12 +1291,14 @@ fn simplify_places(core: &str, quals: Vec<Qual>, tag: &str, zone: Option<&str>) 
     (out, places)
 }
 
+/// A name and its qualifiers, one space between words ("Tree Sentinel
+/// (Leyndell)" has two in the community names).
 fn render(core: &str, quals: &[Qual]) -> String {
-    let mut s = core.to_string();
+    let mut s = core.trim().to_string();
     for q in quals {
         s.push_str(&q.render());
     }
-    s
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The name a list row shows (without the tag, id and health): the row's
@@ -1384,20 +1448,34 @@ pub fn short_name(id: i32) -> Option<String> {
 }
 
 /// The rows of a list. Two rows that would read the same (but for their id)
-/// keep what tells them apart: first every qualifier (Messmer the Impaler's
-/// two boss rows, one of them "(Boss)" in its English name), then the
-/// English name too ("Malenia, Goddess of Rot / Malenia, Blade of Miquella").
+/// keep what tells them apart: first every qualifier but the zone the row
+/// shows anyway (Messmer the Impaler's two boss rows, one of them "(Boss)" in
+/// its English name), then that zone too, then the English name too
+/// ("Malenia, Goddess of Rot / Malenia, Blade of Miquella").
 fn hits_of(rows: &[Picked]) -> Vec<Hit> {
     let key = |h: &Hit| h.label.replacen(&format!(" ({})", h.id), "", 1);
     let mut hits: Vec<Hit> = rows.iter().map(|p| hit_of(p, 0)).collect();
-    for level in 1..=2 {
+    for level in 1..=3 {
         let mut seen: std::collections::HashMap<String, usize> = Default::default();
         for h in &hits {
             *seen.entry(key(h)).or_default() += 1;
         }
-        for (h, p) in hits.iter_mut().zip(rows) {
+        // The rows that read the same, by what they read, and what they
+        // would read one level up.
+        let mut groups: std::collections::HashMap<String, Vec<(usize, Hit)>> = Default::default();
+        for (i, (h, p)) in hits.iter().zip(rows).enumerate() {
             if seen[&key(h)] > 1 {
-                *h = hit_of(p, level);
+                groups.entry(key(h)).or_default().push((i, hit_of(p, level)));
+            }
+        }
+        // A level that tells none of them apart is not taken: it would only
+        // add words the row already shows ("Crab (Siofra River) - Siofra
+        // River / Nokron").
+        for (_, g) in groups {
+            if g.iter().any(|(_, n)| key(n) != key(&g[0].1)) {
+                for (i, n) in g {
+                    hits[i] = n;
+                }
             }
         }
     }
@@ -1405,17 +1483,21 @@ fn hits_of(rows: &[Picked]) -> Vec<Hit> {
 }
 
 /// One list row. `level` 0: short; 1: every qualifier, even those the tag
-/// or the zone already say; 2: and the English name when it is another
-/// name (hits_of).
+/// already says, but the zone the row shows; 2: the zone too; 3: and the
+/// English name when it is another name (hits_of).
 fn hit_of(p: &Picked, level: u8) -> Hit {
     let (e, tag) = (p.e, p.tag);
     // The tag already says how it spawns ([enemy], [ally], [NPC]): no "on
     // your side" / "as an enemy" after it (shorter rows).
     // Where the game has it and the health it spawns with (AaaBbb3334),
     // made to fit the talk menu (fit_row).
-    let (name, other, places) = if level > 0 { names_of(e, "", None) } else { names_of(e, tag, shown_zone(e)) };
+    let (name, other, places) = match level {
+        0 => names_of(e, tag, shown_zone(e)),
+        1 => names_of(e, "", shown_zone(e)),
+        _ => names_of(e, "", None),
+    };
     let name = match other {
-        Some(o) if level > 1 => format!("{name} / {o}"),
+        Some(o) if level > 2 => format!("{name} / {o}"),
         _ => name,
     };
     let hp = (e.hp > 1).then(|| format!("{} HP", scaled_hp(e)));
@@ -1859,6 +1941,81 @@ mod tests {
 
     /// The one test that fills the shared catalogue (tests run in parallel).
     #[test]
+    fn a_zone_in_the_name_is_not_repeated() {
+        // "Miranda Sprout (Siofra River)" placed in "Siofra River / Nokron":
+        // the zone says it.
+        let mut e = entry(44810064, "Miranda Sprout (Siofra River)", Some(44810064), 119);
+        assert_eq!(zones()[92].name, "Siofra River / Nokron");
+        e.zones = &[92];
+        assert_eq!(label(&e, "boss"), "[boss] Miranda Sprout (44810064) - 119 HP - Siofra River / Nokron");
+        // "(Gael Tunnel Boss)" in Gael Tunnel: "(Boss)", said by the tag.
+        let mut e = entry(49100940, "Magma Wyrm (Gael Tunnel Boss)", Some(49100940), 2968);
+        assert_eq!(zones()[63].name, "Gael Tunnel");
+        e.zones = &[63];
+        assert_eq!(label(&e, "boss"), "[boss] Magma Wyrm (49100940) - 2968 HP - Gael Tunnel");
+        assert_eq!(label(&e, "enemy"), "[enemy] Magma Wyrm (Boss) (49100940) - 2968 HP - Gael Tunnel");
+        // Two rows told apart only by it keep it.
+        let mut a = entry(22710064, "Crab (Siofra River)", Some(22710064), 28);
+        let mut b = entry(22710065, "Crab", Some(22710065), 28);
+        (a.zones, b.zones) = (&[92], &[92]);
+        let rows = [Picked { e: &a, tag: "enemy", side: Team::AsSpawned, order: 0, rank: 0 }, Picked { e: &b, tag: "enemy", side: Team::AsSpawned, order: 0, rank: 0 }];
+        let labels: Vec<String> = hits_of(&rows).into_iter().map(|h| h.label).collect();
+        assert_eq!(
+            labels,
+            ["[enemy] Crab (Siofra River) (22710064) - 28 HP - Siofra River / Nokron", "[enemy] Crab (22710065) - 28 HP - Siofra River / Nokron"]
+        );
+        // Rows the same in every way do not get it back for nothing.
+        b.name = a.name.clone();
+        b.english = a.english.clone();
+        let rows = [Picked { e: &a, tag: "enemy", side: Team::AsSpawned, order: 0, rank: 0 }, Picked { e: &b, tag: "enemy", side: Team::AsSpawned, order: 0, rank: 0 }];
+        assert!(hits_of(&rows).iter().all(|h| h.label.starts_with("[enemy] Crab (")
+            && !h.label.contains("(Siofra River)")), "{:?}", hits_of(&rows).iter().map(|h| &h.label).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn only_the_tag_is_in_square_brackets() {
+        // "[Boss]" of the community names reads like the rest: "(Boss)".
+        let mut e = entry(63101093, "Fallingstar Beast (Scaduview) - Hinterland [Boss]", Some(63101093), 1893);
+        assert_eq!(label(&e, "enemy"), "[enemy] Fallingstar Beast (Hinterland) (Boss) (63101093) - 1893 HP");
+        assert_eq!(label(&e, "boss"), "[boss] Fallingstar Beast (Hinterland) (63101093) - 1893 HP");
+        // "[Spirit Summon] Mimic Tear": the [spirit] tag says it.
+        e = entry(100000010, "[Spirit Summon] Mimic Tear", Some(100000010), 900);
+        assert_eq!(label(&e, "spirit"), "[spirit] Mimic Tear (100000010) - 900 HP");
+        assert_eq!(label(&e, "enemy"), "[enemy] Mimic Tear (Spirit Summon) (100000010) - 900 HP");
+        // Other marks of the community names and the game: "{" for "(", a
+        // state between dashes, two spaces.
+        e = entry(35600172, "Godskin Apostle {Godskin Duo)", Some(35600172), 1016);
+        assert_eq!(label(&e, "boss"), "[boss] Godskin Apostle (Godskin Duo) (35600172) - 1016 HP");
+        e = entry(47709910, "Gargoyle (Greatsword) -Passive Battle State-", Some(47709910), 1745);
+        assert_eq!(label(&e, "enemy"), "[enemy] Gargoyle (Greatsword) (Passive Battle State) (47709910) - 1745 HP");
+        e = entry(32510034, "Tree Sentinel  (Leyndell)", Some(32510034), 1745);
+        assert_eq!(label(&e, "enemy"), "[enemy] Tree Sentinel (Leyndell) (32510034) - 1745 HP");
+        // Hyphenated names stay whole.
+        e = entry(43500000, "Demi-Human Chief", Some(43500000), 900);
+        assert_eq!(label(&e, "enemy"), "[enemy] Demi-Human Chief (43500000) - 900 HP");
+    }
+
+    #[test]
+    fn a_place_named_after_the_character_is_not_cut() {
+        // "Lamenter (Boss) (Lamenter's Gaol)": the name is in the place, which
+        // is a place, not "('s Gaol)".
+        let mut e = entry(524270084, "Lamenter (Boss) (Lamenter's Gaol)", Some(524270084), 1551);
+        assert_eq!(label(&e, "enemy"), "[enemy] Lamenter (Boss) (Lamenter's Gaol) (524270084) - 1551 HP");
+        // Placed there: the zone says it.
+        assert_eq!(zones()[105].name, "Lamenter's Gaol");
+        e.zones = &[105];
+        assert_eq!(label(&e, "boss"), "[boss] Lamenter (524270084) - 1551 HP - Lamenter's Gaol");
+        // Inside a longer word or before "'s", the name is not taken out
+        // either; as whole words it still is.
+        let e = named(10003000, "Rat", "Rat (Rats' Nest) (Ratking)");
+        assert_eq!(label(&e, "enemy"), "[enemy] Rat (Rats' Nest) (Ratking) (10003000) - 900 HP");
+        let e = named(10004000, "Malenia", "Malenia (Malenia's Ghost)");
+        assert_eq!(label(&e, "enemy"), "[enemy] Malenia (Malenia's Ghost) (10004000) - 900 HP");
+        let e = named(10005000, "Rennala", "Rennala (Rennala phase 2)");
+        assert_eq!(label(&e, "boss"), "[boss] Rennala (phase 2) (10005000) - 900 HP");
+    }
+
+    #[test]
     fn spawned_page_and_search_use_both_names() {
         let mut rows = vec![
             entry(71000950, "Ancient Hero of Zamor (Mountaintops of the Giants) - Giant-Conquering Hero's Grave [Boss]", Some(71000950), 900),
@@ -1876,7 +2033,7 @@ mod tests {
         let (by_english, by_name, by_id) = (find("azula beastman"), find("needle knight"), find("524180090"));
         *CATALOG.lock().unwrap() = before;
         // A spawned character's rows: its short name; its page: the other name.
-        assert_eq!(short.as_deref(), Some("Ancient Hero of Zamor (Giant-Conquering Hero's Grave) [Boss]"));
+        assert_eq!(short.as_deref(), Some("Ancient Hero of Zamor (Giant-Conquering Hero's Grave) (Boss)"));
         // ("Azula Beastman" says nothing "Beastman of Farum Azula" does not.)
         assert_eq!(others, (None, None, Some("Needle Knight Leda (NPC)".to_string())));
         // The search finds a row by the name it does not show.

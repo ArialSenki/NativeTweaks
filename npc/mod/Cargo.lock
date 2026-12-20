@@ -204,7 +204,7 @@ checksum = "610a5acd306ec67f907abe5567859a3c693fb9886eb1f012ab8f2a47bef3db51"
 
 [[package]]
 name = "npc-spawner"
-version = "1.2.1-beta"
+version = "1.2.2-beta"
 dependencies = [
  "eldenring",
  "fromsoftware-shared",
