@@ -1,0 +1,2 @@
+from-singleton 3.0.1 by Dasaav - https://github.com/Dasaav-dsv/from-singleton
+Dual-licensed MIT OR Apache-2.0; used under the MIT license (LICENSE-MIT). Apache text included for reference.
