@@ -295,7 +295,7 @@ fn build_inner(menu: Menu, page: u32) {
     let rows = page_rows(shown);
     log(format!("talk: {shown:?} built, {} rows in {} ms", rows.len(), t.elapsed().as_millis()));
     for (i, (_, text)) in rows.iter().enumerate() {
-        let t = erui::w(&row_text(text));
+        let t = erui::w(&row_text(&crate::lang::tr_row(text)));
         let view = Utf16View::new(&t);
         unsafe { (h.add_row)(menu, i as u32, &view) };
     }
@@ -365,7 +365,7 @@ fn choose_inner(menu: Menu, page: u32, row: u32) {
                 .iter_mut()
                 .filter(|r| r.id == id)
                 .for_each(|r| r.equip_off ^= 1 << (n as u16 & 15)),
-            OneAct::Bring => {}
+            OneAct::Bring | OneAct::Info => {}
         }
         s.spawned = s.rows.len();
     }

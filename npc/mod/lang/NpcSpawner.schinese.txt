@@ -1,0 +1,729 @@
+# NPC Spawner menu texts. Put this file next to NpcSpawner.ini as
+# NpcSpawner.<language>.txt (the game's Steam language: schinese, tchinese,
+# japanese, koreana, french, german, spanish, latam, italian, polish,
+# brazilian, russian, thai, arabic) or as NpcSpawner.lang.txt to use it
+# whatever the game's language. Each text is two lines: en: the English
+# text, kept exactly as it is, and tr: its translation. An empty tr: keeps
+# the English text. \n is a line break. Lines starting with # are comments.
+# Names of characters and zones come from the game, in its own language.
+# Simplified Chinese (简体中文).
+
+en: NPC Spawner
+tr: NPC 生成器
+
+en: Spawn any NPC or enemy to test settings and mods. Offline only.
+tr: 生成任意 NPC 或敌人，用来测试设置和模组。仅限离线。
+
+en: Status
+tr: 状态
+
+en: Read only: characters spawned and what the last button did. Spawning uses the game's debug character creator; offline only.
+tr: 只读：已生成的角色，以及上一个按钮的结果。生成使用游戏自带的调试角色生成功能；仅限离线。
+
+en: Nothing spawned
+tr: 尚未生成
+
+en: Search by name
+tr: 按名称搜索
+
+en: Type part of a name (any language of the game, or English): the first match is chosen; pick another one below. Empty: everything the filters of What to spawn allow.
+tr: 输入名称的一部分（游戏的任意语言或英文）：会选中第一个结果；可在下方改选其他结果。留空：列出“生成什么”的筛选条件允许的全部角色。
+
+en: e.g. Margit
+tr: 例如 Margit
+
+en: Result
+tr: 结果
+
+en: Matches of the search: the chosen one is spawned. Names from the game's texts and Smithbox (MIT).
+tr: 搜索到的结果：生成的是选中的那一个。名称来自游戏文本和 Smithbox（MIT）。
+
+en: Selected
+tr: 已选择
+
+en: Read only: the match chosen in Result. Spawn below spawns it.
+tr: 只读：在“结果”中选中的角色。下方的“生成”会生成它。
+
+en: none yet
+tr: 尚未选择
+
+en: Spawn
+tr: 生成
+
+en: Spawn the selected character with the current settings.
+tr: 用当前设置生成选中的角色。
+
+en: Spawn the last one again
+tr: 再生成一次上一个
+
+en: Same character and settings as the last spawn, at your current position.
+tr: 与上次生成相同的角色和设置，位置为你当前所在处。
+
+en: Remove the last one
+tr: 移除上一个
+
+en: Removes the most recent character.
+tr: 移除最近生成的角色。
+
+en: Reset all
+tr: 全部重置
+
+en: Heal the living characters and move them back; the dead ones spawn again.
+tr: 治疗存活的角色并让它们回到原位；已死亡的会重新生成。
+
+en: Remove all
+tr: 全部移除
+
+en: Removes every spawned character.
+tr: 移除所有已生成的角色。
+
+en: What to spawn
+tr: 生成什么
+
+en: Narrow the search by type of character and by the zone of the game's maps where it is placed, and choose how the lists show characters. With the name empty, Result lists everything the filters allow.
+tr: 按角色类型和其在游戏地图中所在的区域缩小搜索范围，并选择列表如何显示角色。名称留空时，“结果”会列出筛选条件允许的全部角色。
+
+en: Type
+tr: 类型
+
+en: Bosses, enemies, invaders and hostile NPCs, spirit ashes and allies, or other NPCs.
+tr: 头目、敌人、入侵者和敌对 NPC，骨灰和同伴，或其他 NPC。
+
+en: Area
+tr: 地区
+
+en: Where in the game's maps: the Lands Between, the Realm of Shadow, legacy dungeons, catacombs, caves... Zone below picks one zone of it.
+tr: 游戏地图中的位置：交界地、幽影之地、传承地牢、地下墓地、洞窟……下方的“区域”可选择其中一个区域。
+
+en: Zone
+tr: 区域
+
+en: One zone of the area (its name is below). Zones and placements come from the game's maps; zone names from Smithbox (MIT).
+tr: 该地区中的一个区域（名称显示在下方）。区域和位置来自游戏地图；区域名称来自 Smithbox（MIT）。
+
+en: Zone name
+tr: 区域名称
+
+en: Read only: the zone chosen above.
+tr: 只读：上方选择的区域。
+
+en: All zones
+tr: 所有区域
+
+en: Show
+tr: 显示
+
+en: Each character as boss, enemy, ally, NPC: every character once per way to spawn it ([boss], [enemy] or [invader], [ally], [NPC]; choosing one sets Side), without unnamed rows, dummies, corpses and the game's invisible stand-ins. Every row: all 7000 rows of the game, area variants included.
+tr: 每个角色按头目、敌人、同伴、NPC：每种生成方式各列一次（[boss]、[enemy] 或 [invader]、[ally]、[NPC]；选择后会设置“阵营”），不含无名行、假人、尸体和游戏中不可见的替身。每一行：游戏全部 7000 行，包括各地区的变体。
+
+en: Each character as boss, enemy, ally, NPC
+tr: 每个角色按头目、敌人、同伴、NPC
+
+en: Every row
+tr: 每一行
+
+en: Where and how many
+tr: 位置和数量
+
+en: How many characters appear, where, and how they are laid out.
+tr: 出现多少角色、在哪里出现，以及如何排列。
+
+en: How many
+tr: 数量
+
+en: Characters per spawn.
+tr: 每次生成的角色数。
+
+en: Where
+tr: 位置
+
+en: In front of you, on you, on your lock-on target, on the saved point, or at random points around you.
+tr: 你的前方、你身上、你锁定的目标、保存的位置，或你周围的随机位置。
+
+en: In front
+tr: 前方
+
+en: On me
+tr: 我身上
+
+en: Lock-on target
+tr: 锁定目标
+
+en: Saved point
+tr: 保存的位置
+
+en: Random
+tr: 随机
+
+en: Distance
+tr: 距离
+
+en: Metres in front of you (radius for Random).
+tr: 在你前方的米数（“随机”时为半径）。
+
+en:  m
+tr:  米
+
+en: Formation
+tr: 队形
+
+en: How several characters are laid out.
+tr: 多个角色如何排列。
+
+en: Line
+tr: 一排
+
+en: Circle
+tr: 圆形
+
+en: Grid
+tr: 方阵
+
+en: Turn towards me
+tr: 面向我
+
+en: Spawned characters face you when they appear.
+tr: 生成的角色出现时面向你。
+
+en: Save my position as the spawn point
+tr: 将我的位置保存为生成点
+
+en: Your position becomes the Saved point (Where: Saved point).
+tr: 你的位置会成为“保存的位置”（位置：保存的位置）。
+
+en: Side and behaviour
+tr: 阵营和行为
+
+en: Whose side they are on, their AI, and allies following you.
+tr: 它们属于哪一方、它们的 AI，以及同伴是否跟随你。
+
+en: Side
+tr: 阵营
+
+en: As in the game (its own side), on your side (the spirit-ash team), Enemy (fights you and your allies) or Neutral NPC (does not fight you; team from NeutralTeam in the INI). Any character can be any of them. For a dummy you can hit, Enemy with AI Still is the sure way. Changing it also changes the characters already spawned: they appear again in place, so they forget you as a target.
+tr: 按游戏原样（它自己的阵营）、你这一方（骨灰的阵营）、敌人（攻击你和你的同伴）或中立 NPC（不攻击你；阵营取自 INI 中的 NeutralTeam）。任何角色都可以设为其中任意一种。想要一个能打的假人，最稳妥的是“敌人”加 AI“静止”。更改后，已生成的角色也会改变：它们会在原地重新出现，因此会忘记以你为目标。
+
+en: As in the game
+tr: 按游戏原样
+
+en: Ally
+tr: 同伴
+
+en: Enemy
+tr: 敌人
+
+en: Neutral NPC
+tr: 中立 NPC
+
+en: AI
+tr: AI
+
+en: Active, Paused (frozen entirely) or Still (animated, but does not move or attack). Also applies to the characters already spawned.
+tr: 活动、暂停（完全冻结）或静止（有动画，但不移动也不攻击）。也会作用于已生成的角色。
+
+en: Active
+tr: 活动
+
+en: Paused
+tr: 暂停
+
+en: Still
+tr: 静止
+
+en: Allies follow you and fight like spirit ashes
+tr: 同伴跟随你并像骨灰一样战斗
+
+en: A summon-sign NPC (Millicent, Nepheli...) spawns as its summon, with its own AI, as one of the game's companions: it walks after you and fights for you. A human with no fighting version put on your side fights with a human spirit ash's AI. Off: an ally row spawns as its invader version on your side (it fights, but does not follow). Spawn them after changing it.
+tr: 召唤记号的 NPC（米莉森、奈斐丽……）会以召唤形态生成，带有自己的 AI，作为游戏中的同伴之一：它会跟着你并为你战斗。没有战斗版本的人类若站在你这一方，会使用人形骨灰的 AI 战斗。关闭：同伴行会以入侵者版本生成在你这一方（会战斗，但不会跟随）。更改后请重新生成。
+
+en: Allies left behind catch up
+tr: 掉队的同伴会追上来
+
+en: An ally (Side: Ally, AI: Active) farther than this for 4 s is moved behind you, only while it is behind you and out of sight. 0 = off.
+tr: 同伴（阵营：同伴，AI：活动）距离超过此值 4 秒后，会被移到你身后，只在它位于你身后且不在视野中时进行。0 = 关闭。
+
+en: Health and damage
+tr: 生命和伤害
+
+en: Their health when they appear, how much damage they take, their NG+ scaling and size.
+tr: 它们出现时的生命值、受到多少伤害、周目强化和体型。
+
+en: Health at spawn
+tr: 生成时的生命值
+
+en: Percentage of the character's maximum health.
+tr: 角色最大生命值的百分比。
+
+en:  %
+tr:  %
+
+en: Infinite health
+tr: 无限生命
+
+en: Health is refilled when it drops to 10 %.
+tr: 生命值降到 10% 时会回满。
+
+en: Invulnerable
+tr: 无敌
+
+en: Spawned characters take no damage.
+tr: 生成的角色不受伤害。
+
+en: Damage they take
+tr: 受到的伤害
+
+en: Percentage of the damage the game gives them (100 = as the game, 0 = none, 200 = double).
+tr: 游戏给它们的伤害的百分比（100 = 与游戏相同，0 = 无伤害，200 = 双倍）。
+
+en: Size
+tr: 体型
+
+en: Their size, looks only: their hits stay the game's.
+tr: 它们的体型，仅影响外观：攻击判定仍按游戏原样。
+
+en: Boss health bar for bosses
+tr: 头目显示头目血条
+
+en: Experimental: a spawned boss ([boss]) shows the game's boss health bar while it lives (the game has 3).
+tr: 实验性：生成的头目（[boss]）在存活期间显示游戏的头目血条（游戏最多 3 条）。
+
+en: Spawned bodies stay
+tr: 生成角色的尸体保留
+
+en: Only for the characters NPC Spawner spawns (NativeTweaks' Keep bodies is for every other one). A dead spawned character's body stays where it fell, frozen, with the parts it had alive, and its death fade does not play again and again. Use it with NativeTweaks' Keep bodies. Off: the game's own death, they fade away.
+tr: 仅对 NPC 生成器生成的角色有效（其他角色由 NativeTweaks 的“保留尸体”负责）。生成角色死亡后，尸体会冻结在倒下的位置，保留生前的部件，死亡消失效果不会反复播放。请与 NativeTweaks 的“保留尸体”一起使用。关闭：按游戏原样死亡并消失。
+
+en: Hotkeys
+tr: 快捷键
+
+en: Your own keys for each action, with Ctrl, Shift and / or Alt or none: Ctrl+F6, Shift+K, Alt+Num5, F9, Mouse4. None = no hotkey. They apply at once; Save these settings keeps them.
+tr: 为每个操作设置你自己的按键，可加 Ctrl、Shift 和/或 Alt，也可不加：Ctrl+F6、Shift+K、Alt+Num5、F9、Mouse4。无 = 不设快捷键。立即生效；“保存这些设置”会保留它们。
+
+en: Hotkeys on
+tr: 启用快捷键
+
+en: Off: no hotkey does anything (the menus still work).
+tr: 关闭：所有快捷键都不起作用（菜单仍可使用）。
+
+en: None
+tr: 无
+
+en: Advanced and limits
+tr: 高级和上限
+
+en: The NpcParam ID by hand, model, AI and equipment overrides, the game's character limits, and saving the settings.
+tr: 手动输入 NpcParam ID，覆盖模型、AI 和装备，游戏的角色上限，以及保存设置。
+
+en: NpcParam ID
+tr: NpcParam ID
+
+en: Which character to spawn (the name search fills it in). Empty or 0 copies the nearest living enemy within 30 m.
+tr: 要生成的角色（名称搜索会自动填入）。留空或 0 会复制 30 米内最近的存活敌人。
+
+en: nearest enemy
+tr: 最近的敌人
+
+en: NpcThinkParam ID (AI)
+tr: NpcThinkParam ID（AI）
+
+en: Empty or 0: the copied character's AI, or the NpcParam ID's own. The search fills it in when an area variant has no AI of its own (its base row's AI).
+tr: 留空或 0：使用被复制角色的 AI，或 NpcParam ID 自带的 AI。当某个地区变体没有自己的 AI 时，搜索会填入它基础行的 AI。
+
+en: automatic
+tr: 自动
+
+en: Model (cXXXX)
+tr: 模型（cXXXX）
+
+en: Empty or 0: from the NpcParam ID.
+tr: 留空或 0：取自 NpcParam ID。
+
+en: CharaInitParam ID
+tr: CharaInitParam ID
+
+en: Equipment and look of human NPCs. Empty: as the game's maps give it (the talk menu's Looks picks another).
+tr: 人类 NPC 的装备和外观。留空：按游戏地图中的设置（对话菜单中的“外观”可改选其他）。
+
+en: Most spawned at once
+tr: 同时生成的最大数量
+
+en: Spawning stops at this number (the debug character set holds 76).
+tr: 达到此数量后停止生成（调试角色组最多容纳 76 个）。
+
+en: Active character limit
+tr: 活动角色上限
+
+en: Experimental. The game keeps about 60 characters active and switches map enemies off for every spawned one. Raising it keeps them, at a performance cost. 0 = the game's own; lowering needs a restart.
+tr: 实验性。游戏大约保持 60 个角色处于活动状态，每生成一个就会关闭一个地图上的敌人。提高上限可保留它们，但会降低性能。0 = 游戏自身的值；调低需要重启。
+
+en: Free the slots of removed characters
+tr: 释放已移除角色的位置
+
+en: Removed characters are destroyed a second later. Off: they are only hidden until the next loading screen.
+tr: 已移除的角色会在一秒后被销毁。关闭：它们只会被隐藏，直到下一次读取画面。
+
+en: Save these settings
+tr: 保存这些设置
+
+en: Writes the current settings to NpcSpawner.ini as the defaults.
+tr: 将当前设置作为默认值写入 NpcSpawner.ini。
+
+
+# Talk menu (F11). Its rows mix fixed words and values: a row with no
+# entry of its own is translated piece by piece (the start, what is after
+# ": ", and each value inside "(...)"). Names stay as the game has them.
+
+en: Leave
+tr: 离开
+
+en: Back
+tr: 返回
+
+en: the game
+tr: 游戏
+
+en: active
+tr: 活动
+
+en: paused
+tr: 暂停
+
+en: still
+tr: 静止
+
+en: dead
+tr: 已死亡
+
+en: in front of me
+tr: 我的前方
+
+en: on me
+tr: 我身上
+
+en: on my target
+tr: 我的目标身上
+
+en: on the saved point
+tr: 保存的位置
+
+en: at random around me
+tr: 我周围的随机位置
+
+en: on
+tr: 开
+
+en: off
+tr: 关
+
+en: none
+tr: 无
+
+en: line
+tr: 一排
+
+en: circle
+tr: 圆形
+
+en: grid
+tr: 方阵
+
+en: as in the game
+tr: 按游戏原样
+
+en: ally
+tr: 同伴
+
+en: enemy
+tr: 敌人
+
+en: neutral NPC
+tr: 中立 NPC
+
+en: group A team
+tr: A 组阵营
+
+en: group B team
+tr: B 组阵营
+
+en: against everyone
+tr: 与所有人为敌
+
+en: custom team
+tr: 自定义阵营
+
+en: group A against group B (both against you)
+tr: A 组对 B 组（都与你为敌）
+
+en: group A with you against group B
+tr: A 组和你一起对抗 B 组
+
+en: everyone against everyone
+tr: 所有人互相为敌
+
+en: side
+tr: 阵营
+
+en: group
+tr: 组
+
+en: health
+tr: 生命值
+
+en: Looks
+tr: 外观
+
+en: Looks: as in the game
+tr: 外观：按游戏原样
+
+en: a copy of the nearest enemy
+tr: 最近敌人的复制
+
+en: A copy of the nearest enemy
+tr: 最近敌人的复制
+
+en: Spawn
+tr: 生成
+
+en: Choose what to spawn...
+tr: 选择生成什么……
+
+en: Spawn the last one again
+tr: 再生成一次上一个
+
+en: Where and how many...
+tr: 位置和数量……
+
+en: Side and behaviour...
+tr: 阵营和行为……
+
+en: Health and damage...
+tr: 生命和伤害……
+
+en: Groups and fights...
+tr: 分组和战斗……
+
+en: Spawned characters
+tr: 已生成的角色
+
+en: remove, reset...
+tr: 移除、重置……
+
+en: Hotkeys...
+tr: 快捷键……
+
+en: Advanced...
+tr: 高级……
+
+en: How many
+tr: 数量
+
+en: Where
+tr: 位置
+
+en: Distance
+tr: 距离
+
+en: Formation
+tr: 队形
+
+en: Turn towards me
+tr: 面向我
+
+en: Save my position as the spawn point
+tr: 将我的位置保存为生成点
+
+en: Side
+tr: 阵营
+
+en: AI
+tr: AI
+
+en: Allies follow you and fight like spirit ashes
+tr: 同伴跟随你并像骨灰一样战斗
+
+en: Allies left behind catch up
+tr: 掉队的同伴会追上来
+
+en: beyond
+tr: 超过
+
+en: Health at spawn
+tr: 生成时的生命值
+
+en: Infinite health
+tr: 无限生命
+
+en: Invulnerable
+tr: 无敌
+
+en: Damage they take
+tr: 受到的伤害
+
+en: NG+ scaling
+tr: 周目强化
+
+en: Size
+tr: 体型
+
+en: Boss health bar for bosses
+tr: 头目显示头目血条
+
+en: Spawned bodies stay
+tr: 生成角色的尸体保留
+
+en: Lists and search
+tr: 列表和搜索
+
+en: every row of the game
+tr: 游戏的每一行
+
+en: each character as boss, enemy, ally, NPC
+tr: 每个角色按头目、敌人、同伴、NPC
+
+en: Save these settings to NpcSpawner.ini
+tr: 将这些设置保存到 NpcSpawner.ini
+
+en: Hotkeys
+tr: 快捷键
+
+en: All back to the defaults
+tr: 全部恢复默认
+
+en: Group of the next spawns
+tr: 接下来生成的分组
+
+en: Fight
+tr: 战斗
+
+en: Apply it to the characters already spawned
+tr: 应用到已生成的角色
+
+en: Back to the presets
+tr: 返回预设
+
+en: Use its settings (without spawning)
+tr: 使用它的设置（不生成）
+
+en: Delete this preset
+tr: 删除此预设
+
+en: Remove the last one
+tr: 移除上一个
+
+en: Reset all: heal them, back to where they appeared
+tr: 全部重置：治疗它们并回到出现的位置
+
+en: Remove all
+tr: 全部移除
+
+en: No longer spawned: back
+tr: 已不存在：返回
+
+en: Bring
+tr: 带来
+
+en: Spawn it again (it is dead)
+tr: 重新生成（它已死亡）
+
+en: Heal it
+tr: 治疗它
+
+en: Group
+tr: 分组
+
+en: Remove it
+tr: 移除它
+
+en: Model parts (show or hide pieces)...
+tr: 模型部件（显示或隐藏）……
+
+en: Equipment (take pieces off)...
+tr: 装备（卸下部件）……
+
+en: taken off
+tr: 已卸下
+
+en: worn
+tr: 已穿戴
+
+en: Part
+tr: 部件
+
+en: shown
+tr: 显示
+
+en: hidden
+tr: 隐藏
+
+en: New keys
+tr: 新按键
+
+en: No hotkey
+tr: 无快捷键
+
+en: By type...
+tr: 按类型……
+
+en: By zone of the game...
+tr: 按游戏区域……
+
+en: Favourites
+tr: 收藏
+
+en: Presets
+tr: 预设
+
+en: Remove
+tr: 移除
+
+en: Add
+tr: 添加
+
+en: Save what and how to spawn as a preset
+tr: 将生成内容和方式保存为预设
+
+en: Search
+tr: 搜索
+
+en: Recent
+tr: 最近
+
+en: Everything in
+tr: 全部：
+
+en: All of
+tr: 全部：
+
+en: Next page
+tr: 下一页
+
+en: Previous page
+tr: 上一页
+
+en: Ten pages on
+tr: 向后十页
+
+# A spawned character's page: where the game places it and its health.
+en: Also called
+tr: 又名
+
+en: Found in
+tr: 所在位置
+
+en: Health
+tr: 生命值
+
+en: not placed in the game's maps
+tr: 不在游戏地图中
+
+en: no area scaling
+tr: 无区域强化
+
+en: base
+tr: 基础
+
+en: area scaling
+tr: 区域强化
+
+en: attack
+tr: 攻击

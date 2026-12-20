@@ -1,0 +1,728 @@
+# NPC Spawner menu texts. Put this file next to NpcSpawner.ini as
+# NpcSpawner.<language>.txt (the game's Steam language: schinese, tchinese,
+# japanese, koreana, french, german, spanish, latam, italian, polish,
+# brazilian, russian, thai, arabic) or as NpcSpawner.lang.txt to use it
+# whatever the game's language. Each text is two lines: en: the English
+# text, kept exactly as it is, and tr: its translation. An empty tr: keeps
+# the English text. \n is a line break. Lines starting with # are comments.
+# Names of characters and zones come from the game, in its own language.
+
+en: NPC Spawner
+tr:
+
+en: Spawn any NPC or enemy to test settings and mods. Offline only.
+tr:
+
+en: Status
+tr:
+
+en: Read only: characters spawned and what the last button did. Spawning uses the game's debug character creator; offline only.
+tr:
+
+en: Nothing spawned
+tr:
+
+en: Search by name
+tr:
+
+en: Type part of a name (any language of the game, or English): the first match is chosen; pick another one below. Empty: everything the filters of What to spawn allow.
+tr:
+
+en: e.g. Margit
+tr:
+
+en: Result
+tr:
+
+en: Matches of the search: the chosen one is spawned. Names from the game's texts and Smithbox (MIT).
+tr:
+
+en: Selected
+tr:
+
+en: Read only: the match chosen in Result. Spawn below spawns it.
+tr:
+
+en: none yet
+tr:
+
+en: Spawn
+tr:
+
+en: Spawn the selected character with the current settings.
+tr:
+
+en: Spawn the last one again
+tr:
+
+en: Same character and settings as the last spawn, at your current position.
+tr:
+
+en: Remove the last one
+tr:
+
+en: Removes the most recent character.
+tr:
+
+en: Reset all
+tr:
+
+en: Heal the living characters and move them back; the dead ones spawn again.
+tr:
+
+en: Remove all
+tr:
+
+en: Removes every spawned character.
+tr:
+
+en: What to spawn
+tr:
+
+en: Narrow the search by type of character and by the zone of the game's maps where it is placed, and choose how the lists show characters. With the name empty, Result lists everything the filters allow.
+tr:
+
+en: Type
+tr:
+
+en: Bosses, enemies, invaders and hostile NPCs, spirit ashes and allies, or other NPCs.
+tr:
+
+en: Area
+tr:
+
+en: Where in the game's maps: the Lands Between, the Realm of Shadow, legacy dungeons, catacombs, caves... Zone below picks one zone of it.
+tr:
+
+en: Zone
+tr:
+
+en: One zone of the area (its name is below). Zones and placements come from the game's maps; zone names from Smithbox (MIT).
+tr:
+
+en: Zone name
+tr:
+
+en: Read only: the zone chosen above.
+tr:
+
+en: All zones
+tr:
+
+en: Show
+tr:
+
+en: Each character as boss, enemy, ally, NPC: every character once per way to spawn it ([boss], [enemy] or [invader], [ally], [NPC]; choosing one sets Side), without unnamed rows, dummies, corpses and the game's invisible stand-ins. Every row: all 7000 rows of the game, area variants included.
+tr:
+
+en: Each character as boss, enemy, ally, NPC
+tr:
+
+en: Every row
+tr:
+
+en: Where and how many
+tr:
+
+en: How many characters appear, where, and how they are laid out.
+tr:
+
+en: How many
+tr:
+
+en: Characters per spawn.
+tr:
+
+en: Where
+tr:
+
+en: In front of you, on you, on your lock-on target, on the saved point, or at random points around you.
+tr:
+
+en: In front
+tr:
+
+en: On me
+tr:
+
+en: Lock-on target
+tr:
+
+en: Saved point
+tr:
+
+en: Random
+tr:
+
+en: Distance
+tr:
+
+en: Metres in front of you (radius for Random).
+tr:
+
+en:  m
+tr:
+
+en: Formation
+tr:
+
+en: How several characters are laid out.
+tr:
+
+en: Line
+tr:
+
+en: Circle
+tr:
+
+en: Grid
+tr:
+
+en: Turn towards me
+tr:
+
+en: Spawned characters face you when they appear.
+tr:
+
+en: Save my position as the spawn point
+tr:
+
+en: Your position becomes the Saved point (Where: Saved point).
+tr:
+
+en: Side and behaviour
+tr:
+
+en: Whose side they are on, their AI, and allies following you.
+tr:
+
+en: Side
+tr:
+
+en: As in the game (its own side), on your side (the spirit-ash team), Enemy (fights you and your allies) or Neutral NPC (does not fight you; team from NeutralTeam in the INI). Any character can be any of them. For a dummy you can hit, Enemy with AI Still is the sure way. Changing it also changes the characters already spawned: they appear again in place, so they forget you as a target.
+tr:
+
+en: As in the game
+tr:
+
+en: Ally
+tr:
+
+en: Enemy
+tr:
+
+en: Neutral NPC
+tr:
+
+en: AI
+tr:
+
+en: Active, Paused (frozen entirely) or Still (animated, but does not move or attack). Also applies to the characters already spawned.
+tr:
+
+en: Active
+tr:
+
+en: Paused
+tr:
+
+en: Still
+tr:
+
+en: Allies follow you and fight like spirit ashes
+tr:
+
+en: A summon-sign NPC (Millicent, Nepheli...) spawns as its summon, with its own AI, as one of the game's companions: it walks after you and fights for you. A human with no fighting version put on your side fights with a human spirit ash's AI. Off: an ally row spawns as its invader version on your side (it fights, but does not follow). Spawn them after changing it.
+tr:
+
+en: Allies left behind catch up
+tr:
+
+en: An ally (Side: Ally, AI: Active) farther than this for 4 s is moved behind you, only while it is behind you and out of sight. 0 = off.
+tr:
+
+en: Health and damage
+tr:
+
+en: Their health when they appear, how much damage they take, their NG+ scaling and size.
+tr:
+
+en: Health at spawn
+tr:
+
+en: Percentage of the character's maximum health.
+tr:
+
+en:  %
+tr:
+
+en: Infinite health
+tr:
+
+en: Health is refilled when it drops to 10 %.
+tr:
+
+en: Invulnerable
+tr:
+
+en: Spawned characters take no damage.
+tr:
+
+en: Damage they take
+tr:
+
+en: Percentage of the damage the game gives them (100 = as the game, 0 = none, 200 = double).
+tr:
+
+en: Size
+tr:
+
+en: Their size, looks only: their hits stay the game's.
+tr:
+
+en: Boss health bar for bosses
+tr:
+
+en: Experimental: a spawned boss ([boss]) shows the game's boss health bar while it lives (the game has 3).
+tr:
+
+en: Spawned bodies stay
+tr:
+
+en: Only for the characters NPC Spawner spawns (NativeTweaks' Keep bodies is for every other one). A dead spawned character's body stays where it fell, frozen, with the parts it had alive, and its death fade does not play again and again. Use it with NativeTweaks' Keep bodies. Off: the game's own death, they fade away.
+tr:
+
+en: Hotkeys
+tr:
+
+en: Your own keys for each action, with Ctrl, Shift and / or Alt or none: Ctrl+F6, Shift+K, Alt+Num5, F9, Mouse4. None = no hotkey. They apply at once; Save these settings keeps them.
+tr:
+
+en: Hotkeys on
+tr:
+
+en: Off: no hotkey does anything (the menus still work).
+tr:
+
+en: None
+tr:
+
+en: Advanced and limits
+tr:
+
+en: The NpcParam ID by hand, model, AI and equipment overrides, the game's character limits, and saving the settings.
+tr:
+
+en: NpcParam ID
+tr:
+
+en: Which character to spawn (the name search fills it in). Empty or 0 copies the nearest living enemy within 30 m.
+tr:
+
+en: nearest enemy
+tr:
+
+en: NpcThinkParam ID (AI)
+tr:
+
+en: Empty or 0: the copied character's AI, or the NpcParam ID's own. The search fills it in when an area variant has no AI of its own (its base row's AI).
+tr:
+
+en: automatic
+tr:
+
+en: Model (cXXXX)
+tr:
+
+en: Empty or 0: from the NpcParam ID.
+tr:
+
+en: CharaInitParam ID
+tr:
+
+en: Equipment and look of human NPCs. Empty: as the game's maps give it (the talk menu's Looks picks another).
+tr:
+
+en: Most spawned at once
+tr:
+
+en: Spawning stops at this number (the debug character set holds 76).
+tr:
+
+en: Active character limit
+tr:
+
+en: Experimental. The game keeps about 60 characters active and switches map enemies off for every spawned one. Raising it keeps them, at a performance cost. 0 = the game's own; lowering needs a restart.
+tr:
+
+en: Free the slots of removed characters
+tr:
+
+en: Removed characters are destroyed a second later. Off: they are only hidden until the next loading screen.
+tr:
+
+en: Save these settings
+tr:
+
+en: Writes the current settings to NpcSpawner.ini as the defaults.
+tr:
+
+
+# Talk menu (F11). Its rows mix fixed words and values: a row with no
+# entry of its own is translated piece by piece (the start, what is after
+# ": ", and each value inside "(...)"). Names stay as the game has them.
+
+en: Leave
+tr:
+
+en: Back
+tr:
+
+en: the game
+tr:
+
+en: active
+tr:
+
+en: paused
+tr:
+
+en: still
+tr:
+
+en: dead
+tr:
+
+en: in front of me
+tr:
+
+en: on me
+tr:
+
+en: on my target
+tr:
+
+en: on the saved point
+tr:
+
+en: at random around me
+tr:
+
+en: on
+tr:
+
+en: off
+tr:
+
+en: none
+tr:
+
+en: line
+tr:
+
+en: circle
+tr:
+
+en: grid
+tr:
+
+en: as in the game
+tr:
+
+en: ally
+tr:
+
+en: enemy
+tr:
+
+en: neutral NPC
+tr:
+
+en: group A team
+tr:
+
+en: group B team
+tr:
+
+en: against everyone
+tr:
+
+en: custom team
+tr:
+
+en: group A against group B (both against you)
+tr:
+
+en: group A with you against group B
+tr:
+
+en: everyone against everyone
+tr:
+
+en: side
+tr:
+
+en: group
+tr:
+
+en: health
+tr:
+
+en: Looks
+tr:
+
+en: Looks: as in the game
+tr:
+
+en: a copy of the nearest enemy
+tr:
+
+en: A copy of the nearest enemy
+tr:
+
+en: Spawn
+tr:
+
+en: Choose what to spawn...
+tr:
+
+en: Spawn the last one again
+tr:
+
+en: Where and how many...
+tr:
+
+en: Side and behaviour...
+tr:
+
+en: Health and damage...
+tr:
+
+en: Groups and fights...
+tr:
+
+en: Spawned characters
+tr:
+
+en: remove, reset...
+tr:
+
+en: Hotkeys...
+tr:
+
+en: Advanced...
+tr:
+
+en: How many
+tr:
+
+en: Where
+tr:
+
+en: Distance
+tr:
+
+en: Formation
+tr:
+
+en: Turn towards me
+tr:
+
+en: Save my position as the spawn point
+tr:
+
+en: Side
+tr:
+
+en: AI
+tr:
+
+en: Allies follow you and fight like spirit ashes
+tr:
+
+en: Allies left behind catch up
+tr:
+
+en: beyond
+tr:
+
+en: Health at spawn
+tr:
+
+en: Infinite health
+tr:
+
+en: Invulnerable
+tr:
+
+en: Damage they take
+tr:
+
+en: NG+ scaling
+tr:
+
+en: Size
+tr:
+
+en: Boss health bar for bosses
+tr:
+
+en: Spawned bodies stay
+tr:
+
+en: Lists and search
+tr:
+
+en: every row of the game
+tr:
+
+en: each character as boss, enemy, ally, NPC
+tr:
+
+en: Save these settings to NpcSpawner.ini
+tr:
+
+en: Hotkeys
+tr:
+
+en: All back to the defaults
+tr:
+
+en: Group of the next spawns
+tr:
+
+en: Fight
+tr:
+
+en: Apply it to the characters already spawned
+tr:
+
+en: Back to the presets
+tr:
+
+en: Use its settings (without spawning)
+tr:
+
+en: Delete this preset
+tr:
+
+en: Remove the last one
+tr:
+
+en: Reset all: heal them, back to where they appeared
+tr:
+
+en: Remove all
+tr:
+
+en: No longer spawned: back
+tr:
+
+en: Bring
+tr:
+
+en: Spawn it again (it is dead)
+tr:
+
+en: Heal it
+tr:
+
+en: Group
+tr:
+
+en: Remove it
+tr:
+
+en: Model parts (show or hide pieces)...
+tr:
+
+en: Equipment (take pieces off)...
+tr:
+
+en: taken off
+tr:
+
+en: worn
+tr:
+
+en: Part
+tr:
+
+en: shown
+tr:
+
+en: hidden
+tr:
+
+en: New keys
+tr:
+
+en: No hotkey
+tr:
+
+en: By type...
+tr:
+
+en: By zone of the game...
+tr:
+
+en: Favourites
+tr:
+
+en: Presets
+tr:
+
+en: Remove
+tr:
+
+en: Add
+tr:
+
+en: Save what and how to spawn as a preset
+tr:
+
+en: Search
+tr:
+
+en: Recent
+tr:
+
+en: Everything in
+tr:
+
+en: All of
+tr:
+
+en: Next page
+tr:
+
+en: Previous page
+tr:
+
+en: Ten pages on
+tr:
+
+# A spawned character's page: where the game places it and its health.
+en: Also called
+tr: 
+
+en: Found in
+tr: 
+
+en: Health
+tr: 
+
+en: not placed in the game's maps
+tr: 
+
+en: no area scaling
+tr: 
+
+en: base
+tr: 
+
+en: area scaling
+tr: 
+
+en: attack
+tr: 

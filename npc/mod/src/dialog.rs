@@ -626,6 +626,18 @@ impl Dialog {
                     (row.template.chr_id == 0 && row.template.chara_init_id >= 0)
                         .then(|| (Choice::OpenEquip(id), "Equipment (take pieces off)...".to_string())),
                 )
+                // The lists show one name; the community (English) name,
+                // when it is another, is here.
+                .chain(
+                    crate::catalog::other_name(row.template.npc_param_id)
+                        .map(|o| (Choice::One(id, OneAct::Info), format!("Also called: {o}"))),
+                )
+                .chain(crate::catalog::details_of(row.template.npc_param_id.max(0) as u32).into_iter().flat_map(|(place, strength)| {
+                    [
+                        (Choice::One(id, OneAct::Info), format!("Found in: {place}")),
+                        (Choice::One(id, OneAct::Info), format!("Health: {strength}")),
+                    ]
+                }))
                 .chain([(Choice::Back, "Back".to_string())])
                 .collect()
             }

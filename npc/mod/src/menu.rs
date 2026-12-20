@@ -22,6 +22,7 @@ use windows::{
 use crate::{
     config::{AiMode, Config, Formation, Placement, Team},
     erui::{self, Api, Utf16View},
+    lang::tr,
     log,
 };
 
@@ -589,7 +590,7 @@ impl Builder<'_> {
     }
 
     fn button(&mut self, label: &str, help: &str, id: usize) -> erui::RowHandle {
-        let (l, h) = (erui::w(label), erui::w(help));
+        let (l, h) = (erui::w(tr(label)), erui::w(tr(help)));
         let d = erui::ButtonDesc {
             size: size_of::<erui::ButtonDesc>() as u32,
             flags: 0,
@@ -607,7 +608,7 @@ impl Builder<'_> {
     }
 
     fn toggle(&mut self, label: &str, help: &str, id: usize, on: bool) -> erui::RowHandle {
-        let (l, h) = (erui::w(label), erui::w(help));
+        let (l, h) = (erui::w(tr(label)), erui::w(tr(help)));
         let d = erui::ToggleDesc {
             size: size_of::<erui::ToggleDesc>() as u32,
             flags: 0,
@@ -626,8 +627,8 @@ impl Builder<'_> {
     }
 
     fn choice(&mut self, label: &str, help: &str, id: usize, options: &[&str], initial: usize) {
-        let (l, h) = (erui::w(label), erui::w(help));
-        let texts: Vec<Vec<u16>> = options.iter().map(|o| erui::w(o)).collect();
+        let (l, h) = (erui::w(tr(label)), erui::w(tr(help)));
+        let texts: Vec<Vec<u16>> = options.iter().map(|o| erui::w(tr(o))).collect();
         let views: Vec<Utf16View> = texts.iter().map(|t| Utf16View::new(t)).collect();
         let d = erui::ChoiceDesc {
             size: size_of::<erui::ChoiceDesc>() as u32,
@@ -648,7 +649,7 @@ impl Builder<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn numeric(&mut self, label: &str, help: &str, id: usize, min: i64, max: i64, step: i64, initial: i64, suffix: &str) {
-        let (l, h, s) = (erui::w(label), erui::w(help), erui::w(suffix));
+        let (l, h, s) = (erui::w(tr(label)), erui::w(tr(help)), erui::w(tr(suffix)));
         let d = erui::NumericSliderDesc {
             size: size_of::<erui::NumericSliderDesc>() as u32,
             flags: 0,
@@ -676,8 +677,8 @@ impl Builder<'_> {
     }
 
     fn custom_ex(&mut self, label: &str, help: &str, id: usize, values: &[&str], enabled: bool) -> erui::RowHandle {
-        let (l, h) = (erui::w(label), erui::w(help));
-        let texts: Vec<Vec<u16>> = values.iter().map(|v| erui::w(v)).collect();
+        let (l, h) = (erui::w(tr(label)), erui::w(tr(help)));
+        let texts: Vec<Vec<u16>> = values.iter().map(|v| erui::w(tr(v))).collect();
         let views: Vec<Utf16View> = texts.iter().map(|t| Utf16View::new(t)).collect();
         let d = erui::CustomSliderDesc {
             size: size_of::<erui::CustomSliderDesc>() as u32,
@@ -711,7 +712,7 @@ impl Builder<'_> {
         placeholder: &str,
         max_len: u32,
     ) -> erui::RowHandle {
-        let (l, h, i, p) = (erui::w(label), erui::w(help), erui::w(initial), erui::w(placeholder));
+        let (l, h, i, p) = (erui::w(tr(label)), erui::w(tr(help)), erui::w(initial), erui::w(tr(placeholder)));
         let d = erui::TextInputDesc {
             size: size_of::<erui::TextInputDesc>() as u32,
             flags: 0,
@@ -731,7 +732,7 @@ impl Builder<'_> {
     }
 
     fn submenu(&mut self, label: &str, help: &str, title: &str) -> erui::PageHandle {
-        let (l, h, t) = (erui::w(label), erui::w(help), erui::w(title));
+        let (l, h, t) = (erui::w(tr(label)), erui::w(tr(help)), erui::w(tr(title)));
         let d = erui::SubmenuDesc {
             size: size_of::<erui::SubmenuDesc>() as u32,
             flags: 0,
@@ -769,6 +770,7 @@ pub fn add_pages(provider: erui::ProviderHandle, parent: erui::PageHandle, initi
 
 fn register_inner(module: HMODULE, initial: Config, hosted: Option<(erui::ProviderHandle, erui::PageHandle)>) -> bool {
     let Some(api) = connect() else { return false };
+    crate::lang::load(crate::dll_dir(), &erui::GameLanguageInfo::query(&api));
     crate::talk::register();
     // A hosted menu is part of NativeTweaks' provider: never aborted here.
     let abort = |p: erui::ProviderHandle| {

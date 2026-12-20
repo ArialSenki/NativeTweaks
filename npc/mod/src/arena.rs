@@ -1185,6 +1185,7 @@ impl Arena {
                 }
                 log(format!("one: npc {npc} #{id} equipment left out {off:#06x}: spawned again"));
             }
+            OneAct::Info => {}
             OneAct::Remove => {
                 let s = self.spawned.remove(i);
                 if let Some(chr) = world.chr_ins_by_handle_mut(&s.handle) {
@@ -1554,6 +1555,8 @@ pub enum OneAct {
     TogglePart(u8),
     /// Takes one piece of its equipment off, or puts it back (EQUIP_SLOTS).
     ToggleEquip(u8),
+    /// A row that only informs (where the game has it, its health): nothing.
+    Info,
 }
 
 /// The pieces of a human's CharaInitParam the equipment page can leave out.

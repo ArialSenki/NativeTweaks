@@ -45,6 +45,34 @@ pub struct Utf16View {
     pub reserved: u32,
 }
 
+/// ERUI_GameLanguageInfo: `identifier` is the Steam language token in UTF-8
+/// (english, schinese, japanese...), owned by the host until process exit.
+#[repr(C)]
+pub struct GameLanguageInfo {
+    pub size: u32,
+    pub known_language: u32,
+    pub identifier: StringView,
+    pub reserved: [u32; 2],
+}
+
+impl GameLanguageInfo {
+    /// The Steam token, or "" when the host does not know it.
+    pub fn query(api: &Api) -> String {
+        let Some(get) = api.get_game_language else { return String::new() };
+        let mut info = GameLanguageInfo {
+            size: size_of::<GameLanguageInfo>() as u32,
+            known_language: 0,
+            identifier: StringView { data: std::ptr::null(), length: 0, reserved: 0 },
+            reserved: [0; 2],
+        };
+        if get(&mut info) != OK || info.identifier.data.is_null() || info.identifier.length > 64 {
+            return String::new();
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(info.identifier.data, info.identifier.length as usize) };
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
 impl StringView {
     pub fn new(s: &'static str) -> Self {
         StringView { data: s.as_ptr(), length: s.len() as u32, reserved: 0 }
@@ -269,7 +297,7 @@ pub struct Api {
     pub set_row_value: Option<extern "C" fn(ProviderHandle, RowHandle, u8) -> Result>,
     get_row_value: Slot,
     enqueue_alert: Slot,
-    get_game_language: Slot,
+    pub get_game_language: Option<extern "C" fn(*mut GameLanguageInfo) -> Result>,
     // API 1.1
     pub add_text_input:
         Option<extern "C" fn(ProviderHandle, PageHandle, *const TextInputDesc, *mut RowHandle) -> Result>,
@@ -317,6 +345,7 @@ pub type SetRowTextFn =
 const _: () = {
     use std::mem::size_of;
     assert!(size_of::<StringView>() == 16);
+    assert!(size_of::<GameLanguageInfo>() == 32);
     assert!(size_of::<Utf16View>() == 16);
     assert!(size_of::<ProviderDesc>() == 56);
     assert!(size_of::<ButtonDesc>() == 64);

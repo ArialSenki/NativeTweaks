@@ -1,14 +1,14 @@
-# NativeTweaks r158 · Source with NPC Spawner
+# NativeTweaks r159 · Source with NPC Spawner
 
-**[Original downloads](https://github.com/ArialSenki/NativeTweaks/releases/tag/r158)** · [Player guide](https://github.com/ArialSenki/NativeTweaks) · [Release history](https://github.com/ArialSenki/NativeTweaks/blob/main/HISTORY.md)
+**[Original downloads](https://github.com/ArialSenki/NativeTweaks/releases/tag/r159)** · [Player guide](https://github.com/ArialSenki/NativeTweaks) · [Release history](https://github.com/ArialSenki/NativeTweaks/blob/main/HISTORY.md)
 
 This is the Windows source for the NativeTweaks DLL with both built-in mods. You can download this whole tree as a ZIP. The libraries and headers are in the tree, so you don’t have to initialize a submodule.
 
 | Component | Source | Purpose |
 | --- | --- | --- |
-| NativeTweaks r158 | [C++](src) | Menu, options and integration with ERNativeUI |
+| NativeTweaks r159 | [C++](src) | Menu, options and integration with ERNativeUI |
 | Multiple Spirit Ashes 1.0.4 | [Rust](msa/src) | Built-in summoning features |
-| NPC Spawner 1.1.1-beta | [Rust](npc/mod/src) | Built-in spawner, enabled by the `npc-spawner` feature |
+| NPC Spawner 1.2.1-beta | [Rust](npc/mod/src) | Built-in spawner, enabled by the `npc-spawner` feature |
 
 ## Build on Windows x64
 

@@ -31,6 +31,7 @@ pub mod erui;
 pub mod formation;
 pub mod game;
 pub mod hotkeys;
+pub mod lang;
 pub mod menu;
 pub mod presets;
 pub mod talk;
@@ -443,7 +444,7 @@ fn describe_id(id: u32) -> String {
 }
 
 fn describe(t: &Template) -> String {
-    match catalog::name(t.npc_param_id).or_else(|| npc_name(t.npc_param_id)) {
+    match catalog::short_name(t.npc_param_id).or_else(|| npc_name(t.npc_param_id)) {
         Some(n) => format!("{n} ({})", t.npc_param_id),
         None => format!("NpcParam {} (c{:04})", t.npc_param_id, t.chr_id),
     }
