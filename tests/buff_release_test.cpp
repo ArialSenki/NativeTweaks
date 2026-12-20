@@ -37,6 +37,7 @@ void link(Entry& entry, std::uintptr_t row, float length, Entry* next) {
     put(&entry, buff_release::kEntryRow, row);
     put(&entry, buff_release::kEntryLength, length);
     put(&entry, buff_release::kEntryTimeLeft, length);
+    put(&entry, buff_release::kEntryTimeLeft2, length);
     put(&entry, buff_release::kEntryNext, next ? addr(next) : std::uintptr_t{});
 }
 
@@ -76,13 +77,19 @@ int main() {
     check(changed == 3, "three permanent effects of our rows are timed again");
     check(get<float>(&e[0], buff_release::kEntryLength) == 30.0f &&
           get<float>(&e[0], buff_release::kEntryTimeLeft) == 30.0f, "row A gets its own length");
+    // r165: the second countdown (+0x44) must change too, or the buff never ends.
+    check(get<float>(&e[0], buff_release::kEntryTimeLeft2) == 30.0f &&
+          get<float>(&e[3], buff_release::kEntryTimeLeft2) == 90.0f, "both countdowns are timed again");
     check(get<float>(&e[3], buff_release::kEntryLength) == 90.0f &&
           get<float>(&e[3], buff_release::kEntryTimeLeft) == 90.0f, "row B gets its own length");
-    check(get<float>(&e[4], buff_release::kEntryTimeLeft) == buff_release::kShortest, "0 % ends at once");
-    check(get<float>(&e[1], buff_release::kEntryLength) == -1.0f, "other permanent effects stay");
-    check(get<float>(&e[2], buff_release::kEntryTimeLeft) == 12.5f, "timed effects keep their time left");
+    check(get<float>(&e[4], buff_release::kEntryTimeLeft) == buff_release::kShortest &&
+          get<float>(&e[4], buff_release::kEntryTimeLeft2) == buff_release::kShortest, "0 % ends at once");
+    check(get<float>(&e[1], buff_release::kEntryLength) == -1.0f &&
+          get<float>(&e[1], buff_release::kEntryTimeLeft2) == -1.0f, "other permanent effects stay");
+    check(get<float>(&e[2], buff_release::kEntryTimeLeft) == 12.5f &&
+          get<float>(&e[2], buff_release::kEntryTimeLeft2) == 12.5f, "timed effects keep their time left");
     check(get<float>(&e[5], buff_release::kEntryLength) == 4.0f, "other timed effects stay");
-    check(writes == 6, "only two writes per changed effect");
+    check(writes == 9, "only three writes per changed effect");
 
     writes = 0;
     check(buff_release::release(0, rows, lengths, reader, writer) == 0 && writes == 0, "no player: nothing");

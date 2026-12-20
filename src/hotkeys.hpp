@@ -78,6 +78,10 @@ struct Target {
 // players can edit them while the game runs.
 void start(const std::wstring& config_path, const Target& target) noexcept;
 
+// True while a hotkey is changing an option on this thread (r165: the
+// open-a-screen buttons then refuse when another menu is open).
+bool running_on_this_thread() noexcept;
+
 // Chord text bound to an option (for its help line), or empty.
 [[nodiscard]] std::wstring hotkey_for(std::wstring_view option_key);
 

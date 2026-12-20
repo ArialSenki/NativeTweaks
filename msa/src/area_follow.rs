@@ -786,6 +786,9 @@ fn track_warp_manager(manager: &SummonBuddyManager, state: &mut AreaFollowState)
         ));
     }
     state.warp_manager_addr = Some(addr);
+    // A failed warp-all in one area must not switch follow off for the rest
+    // of the session (audit 5-12 b).
+    state.disabled = false;
     state.warp_profile = None;
     state.saved_triggers = None;
     state.boss_zone = None;
@@ -1304,8 +1307,10 @@ fn update_native_warp_all(
     } else {
         NATIVE_WARP_ALL_SETTLE
     };
+    // A failed warp-all switches off only the warp-all flag below, not the
+    // boss fog crossing (it raises the entries another way).
     if waited < settle
-        || state.disabled
+        || (state.disabled && !state.fog_crossing)
         || state.raised_at.is_some()
         || state
             .last_at

@@ -28,6 +28,9 @@ bool safe_write(std::uintptr_t address, const void* in, std::size_t size) noexce
 
 // Atomic `*address |= bits` (for flag bytes the game also writes).
 bool or_byte(std::uintptr_t address, std::uint8_t bits) noexcept;
+// True on a thread that is inside one of the guarded accesses above (their
+// faults are expected; the fault logger skips them).
+bool in_guarded_access() noexcept;
 
 template <class T>
 bool read(std::uintptr_t address, T& out) noexcept { return safe_read(address, &out, sizeof(T)); }

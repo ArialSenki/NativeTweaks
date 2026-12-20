@@ -37,11 +37,18 @@ int access_violation_only(unsigned long code) noexcept {
     return code == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
 }
 
+// Set while a guarded copy runs: memcpy lives in VCRUNTIME140.dll, so the
+// fault logger cannot tell these faults by address (audit 5-12).
+thread_local int t_guarded_depth = 0;
+
 bool copy_guarded(void* destination, const void* source, std::size_t size) noexcept {
+    ++t_guarded_depth;
     __try {
         std::memcpy(destination, source, size);
+        --t_guarded_depth;
         return true;
     } __except (access_violation_only(GetExceptionCode())) {
+        --t_guarded_depth;
         // Each fault goes through the kernel and every exception handler in
         // the process, so PerfLog counts them.
         perf::count_fault();
@@ -119,12 +126,25 @@ std::uintptr_t rip_target(const std::uint8_t* hit, std::size_t disp_at, std::siz
 // 2.7.0.0 (1.17) keeps the 2.7.1.0 section layout and the structure offsets used
 // here (checked offline, 05-11; the option patterns still prove themselves).
 bool game_has_2_7_1_layout() noexcept {
-    wchar_t path[MAX_PATH]{};
-    if (!GetModuleFileNameW(static_cast<HMODULE>(game::image()), path, MAX_PATH)) return false;
+    // Long install paths: up to 32767 characters, not MAX_PATH (audit 5-12).
+    std::vector<wchar_t> path_buffer;
+    std::vector<std::uint8_t> data;
+    try {
+        path_buffer.resize(32768);
+    } catch (...) {
+        return false;
+    }
+    const wchar_t* const path = path_buffer.data();
+    const DWORD path_length = GetModuleFileNameW(static_cast<HMODULE>(game::image()), path_buffer.data(), 32768);
+    if (!path_length || path_length >= 32768) return false;
     DWORD handle{};
     const DWORD size = GetFileVersionInfoSizeW(path, &handle);
     if (!size) return false;
-    std::vector<std::uint8_t> data(size);
+    try {
+        data.resize(size);
+    } catch (...) {
+        return false;
+    }
     if (!GetFileVersionInfoW(path, 0, size, data.data())) return false;
     VS_FIXEDFILEINFO* info{};
     UINT length{};
@@ -149,15 +169,20 @@ bool safe_write(std::uintptr_t address, const void* in, std::size_t size) noexce
 
 namespace {
 bool or_byte_guarded(volatile char* target, char bits) noexcept {
+    ++t_guarded_depth;
     __try {
         _InterlockedOr8(target, bits);
+        --t_guarded_depth;
         return true;
     } __except (access_violation_only(GetExceptionCode())) {
+        --t_guarded_depth;
         perf::count_fault();
         return false;
     }
 }
 } // namespace
+
+bool in_guarded_access() noexcept { return t_guarded_depth > 0; }
 
 bool or_byte(std::uintptr_t address, std::uint8_t bits) noexcept {
     if (address < 0x10000) return false;
@@ -391,10 +416,15 @@ void scan_singletons() {  // may throw std::bad_alloc; find_singleton catches it
     }
 }
 
+// Guarded like copy_guarded, so the fault logger skips a fault here (audit 5-12 b).
 const char* singleton_name(const SingletonEntry& e) noexcept {
+    ++t_guarded_depth;
     __try {
-        return g_get_name ? g_get_name(reinterpret_cast<const void*>(e.reflection)) : nullptr;
+        const char* const name = g_get_name ? g_get_name(reinterpret_cast<const void*>(e.reflection)) : nullptr;
+        --t_guarded_depth;
+        return name;
     } __except (access_violation_only(GetExceptionCode())) {
+        --t_guarded_depth;
         return nullptr;
     }
 }

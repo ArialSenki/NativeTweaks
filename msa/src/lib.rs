@@ -92,7 +92,7 @@ use windows::Win32::{
 
 const LOG_FILE_NAME: &str = "NativeTweaks.SpiritAshes.log";
 const STANDALONE_LOG_FILE_NAME: &str = "MultipleSpiritAshes.log";
-const BUILD_VERSION: &str = "1.0.5-all-1.17";
+const BUILD_VERSION: &str = "1.0.7-all-1.17";
 /// The standalone mod; it must not run beside the built-in copy.
 const STANDALONE_DLL_NAME: &str = "MultipleSpiritAshes.dll";
 /// Named mutex the standalone copy holds for the life of the process, so the
@@ -899,6 +899,7 @@ unsafe extern "system" fn guarded_clear_owner_groups(
         guarded_clear_owner_groups_inner(manager_ptr, owner_id)
     }));
     if guarded.is_err() {
+        disarm_native_hooks();
         if !HOOK_PANIC_REPORTED.swap(true, Ordering::Relaxed) {
             log_line("native owner-group guard panicked: the game's clear ran unchanged");
         }
@@ -1048,6 +1049,7 @@ unsafe extern "system" fn scoped_native_exit(manager_ptr: *mut SummonBuddyManage
         scoped_native_exit_inner(manager_ptr, &mut native_called)
     }));
     if guarded.is_err() {
+        disarm_native_hooks();
         if !HOOK_PANIC_REPORTED.swap(true, Ordering::Relaxed) {
             log_line("native scoped-dismissal hook panicked: the game's exit ran instead");
         }
@@ -1529,16 +1531,27 @@ fn guarded_task(name: &str, task: impl FnOnce()) {
         // left half-way (a summon gate held open, prompts hidden, old HUD rows).
         let _ = std::panic::catch_unwind(|| {
             reset_native_prompt_flags();
-            for pending in [
-                &PENDING_SWITCH_CLEAR_EFFECT,
-                &PENDING_SWITCH_GOODS_ID,
-                &PENDING_ITEM_DISMISS_EFFECT,
-                &PENDING_ITEM_DISMISS_GOODS,
-            ] {
-                pending.store(-1, Ordering::Release);
-            }
+            disarm_native_hooks();
+            // NativeTweaks' calls would wait their full timeout each time.
+            game_thread::READY.store(false, Ordering::Release);
             hud::clear_rows_after_panic();
         });
+    }
+}
+
+/// After a panic the native exit and clear hooks pass straight to the game's
+/// own code: their filters read state only the stopped tasks keep current
+/// (audit 5-12 b).
+fn disarm_native_hooks() {
+    NATIVE_EXIT_FILTER_READY.store(false, Ordering::Release);
+    NATIVE_CLEAR_GUARD_READY.store(false, Ordering::Release);
+    for pending in [
+        &PENDING_SWITCH_CLEAR_EFFECT,
+        &PENDING_SWITCH_GOODS_ID,
+        &PENDING_ITEM_DISMISS_EFFECT,
+        &PENDING_ITEM_DISMISS_GOODS,
+    ] {
+        pending.store(-1, Ordering::Release);
     }
 }
 
@@ -1931,7 +1944,7 @@ fn spirit_ash_task(_: &FD4TaskData) {
             Duration::from_secs(1)
         };
         state.next_report = Some(now + report_interval);
-        log_line(format_args!(
+        let line = format!(
             "state: alive_ashes={} active_effect={} active_effect_raw={} request_effect={} requested_goods={} active_goods={} active_buddy_stone={} player_dead={} alive_flag_before_clear={} disappear_before_clear={} manager_disappear_now={} item_cooldown={:.2} activation_range={} groups={}",
             state.previous_live_effects.len(),
             active_effect,
@@ -1947,7 +1960,19 @@ fn spirit_ash_task(_: &FD4TaskData) {
             manager.item_use_cooldown_timer,
             manager.is_within_activation_range,
             group_snapshot(manager, &buddy_to_trigger)
-        ));
+        );
+        // Only when something changed, plus once a minute, so a long session
+        // does not fill the log with identical lines (audit 5-12).
+        static LAST_REPORT: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+        if let Ok(mut last) = LAST_REPORT.lock() {
+            let repeat = last.as_ref().is_some_and(|(text, at)| {
+                *text == line && now.duration_since(*at) < Duration::from_secs(60)
+            });
+            if !repeat {
+                log_line(&line);
+                *last = Some((line, now));
+            }
+        }
     }
 }
 
@@ -4181,6 +4206,12 @@ pub(crate) fn log_line(message: impl std::fmt::Display) {
         let Some(path) = module_dir().map(|dir| dir.join(name)) else {
             return;
         };
+        // Over 4 MB from earlier sessions: keep it as .old and start afresh.
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 4 * 1024 * 1024) {
+            let old = path.with_extension("log.old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&path, &old);
+        }
         *guard = OpenOptions::new().create(true).append(true).open(path).ok();
         if guard.is_none() {
             LOG_OPEN_FAILED.store(true, Ordering::Relaxed);

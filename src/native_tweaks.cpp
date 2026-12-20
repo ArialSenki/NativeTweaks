@@ -35,7 +35,7 @@ namespace {
 HMODULE g_own_module{};
 erui::Registration g_registration{};
 // Build tag shown in the log and, with ERUI 1.3, on the title screen.
-constexpr wchar_t kBuildTag[] = L"r164";
+constexpr wchar_t kBuildTag[] = L"r165";
 SRWLOCK g_settings_lock = SRWLOCK_INIT;
 SRWLOCK g_save_lock = SRWLOCK_INIT;
 SRWLOCK g_log_lock = SRWLOCK_INIT;
@@ -1498,10 +1498,10 @@ std::wstring game_relative_path(std::wstring_view directory) {
     if (mods == std::wstring::npos) return {};
     const std::size_t mod_end = lower.find(L'\\', mods + 6);
     if (mod_end == std::wstring::npos) return {};
-    wchar_t exe[MAX_PATH]{};
-    const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    if (length == 0 || length >= MAX_PATH) return {};
-    std::wstring game(exe, length);
+    std::vector<wchar_t> exe(32768);
+    const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (length == 0 || length >= exe.size()) return {};
+    std::wstring game(exe.data(), length);
     const std::size_t exe_slash = game.find_last_of(L"\\/");
     if (exe_slash == std::wstring::npos) return {};
     game.resize(exe_slash + 1);
@@ -1767,8 +1767,10 @@ std::size_t decimals_of(const std::string& text) {
 }
 
 std::wstring format_number(double value, std::size_t decimals) {
+    // A template range like Max=1e300 formats hundreds of digits: truncate
+    // instead of swprintf_s' invalid-parameter exit (audit 5-12 b).
     wchar_t buffer[64]{};
-    swprintf_s(buffer, L"%.*f", static_cast<int>(decimals), value);
+    _snwprintf_s(buffer, _TRUNCATE, L"%.*f", static_cast<int>(decimals), value);
     return buffer;
 }
 
@@ -2564,7 +2566,18 @@ bool module_has_own_erui_menu(const std::wstring& module_path) noexcept {
             continue;
         const std::string_view data(reinterpret_cast<const char*>(base + section->VirtualAddress),
             (std::min)(section->Misc.VirtualSize, section->SizeOfRawData));
-        if (data.find(needle) != std::string_view::npos) return true;
+        // Packed DLLs can keep pages of a section unreadable (audit 5-12).
+        bool readable = true;
+        for (const char* at = data.data(); readable && at < data.data() + data.size();) {
+            MEMORY_BASIC_INFORMATION info{};
+            if (!VirtualQuery(at, &info, sizeof(info)) || info.State != MEM_COMMIT ||
+                (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !info.RegionSize) {
+                readable = false;
+                break;
+            }
+            at = static_cast<const char*>(info.BaseAddress) + info.RegionSize;
+        }
+        if (readable && data.find(needle) != std::string_view::npos) return true;
     }
     return false;
 }
@@ -3445,7 +3458,6 @@ DWORD WINAPI initialize_mod(void*) noexcept {
 // MO2 bridge's handlers still run) and does no allocation.
 wchar_t g_fault_path[MAX_PATH]{};
 std::atomic<int> g_faults_logged{0};
-std::uintptr_t g_game_base{}, g_game_end{};
 
 void fault_describe(std::uintptr_t address, char* out, std::size_t size) noexcept {
     MEMORY_BASIC_INFORMATION info{};
@@ -3473,10 +3485,42 @@ void fault_describe(std::uintptr_t address, char* out, std::size_t size) noexcep
         static_cast<unsigned long>(info.Protect));
 }
 
+// Return addresses of the faulting stack. Guarded: code without unwind data
+// (anti-tamper) can leave Rsp anywhere, and a fault inside this handler would
+// end the game for a fault that was harmless (audit 5-12).
+int walk_fault_stack(CONTEXT context, DWORD64* out, int max) noexcept {
+    int count = 0;
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const DWORD64 low = reinterpret_cast<DWORD64>(tib->StackLimit);
+    const DWORD64 high = reinterpret_cast<DWORD64>(tib->StackBase);
+    __try {
+        for (int depth = 0; depth < max; ++depth) {
+            DWORD64 image{};
+            PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(context.Rip, &image, nullptr);
+            if (!entry) {
+                if (context.Rsp < low || context.Rsp + 8 > high) break;
+                context.Rip = *reinterpret_cast<DWORD64*>(context.Rsp);  // leaf function
+                context.Rsp += 8;
+            } else {
+                void* handler_data{};
+                DWORD64 frame{};
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, entry, &context, &handler_data, &frame, nullptr);
+            }
+            if (!context.Rip) break;
+            out[count++] = context.Rip;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return count;
+}
+
 LONG CALLBACK fault_logger(EXCEPTION_POINTERS* pointers) noexcept {
     const EXCEPTION_RECORD& record = *pointers->ExceptionRecord;
     const std::uintptr_t rip = reinterpret_cast<std::uintptr_t>(record.ExceptionAddress);
     if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    // Guarded reads and writes fault on purpose, also inside memcpy in
+    // VCRUNTIME140.dll, outside our own modules.
+    if (game::in_guarded_access()) return EXCEPTION_CONTINUE_SEARCH;
     // Not our own modules: NativeTweaks and ERNativeUI read game memory with
     // guarded reads that fault on purpose.
     HMODULE owner{};
@@ -3485,8 +3529,9 @@ LONG CALLBACK fault_logger(EXCEPTION_POINTERS* pointers) noexcept {
         (owner == g_own_module || owner == GetModuleHandleW(L"ERNativeUI.dll")))
         return EXCEPTION_CONTINUE_SEARCH;
     if (g_faults_logged.fetch_add(1) >= 4) return EXCEPTION_CONTINUE_SEARCH;
-    static char line[4096];
-    static char part[400];
+    // On this thread's stack: two threads can fault at once (audit 5-12).
+    char line[4096];
+    char part[400];
     std::size_t used = 0;
     const auto add = [&](const char* text) noexcept {
         const std::size_t n = std::strlen(text);
@@ -3514,22 +3559,11 @@ LONG CALLBACK fault_logger(EXCEPTION_POINTERS* pointers) noexcept {
         _snprintf_s(part, _TRUNCATE, "  %s = %s\r\n", reg.name, where);
         add(part);
     }
-    CONTEXT context = c;
-    for (int depth = 0; depth < 12; ++depth) {
-        DWORD64 image{};
-        PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(context.Rip, &image, nullptr);
-        if (!entry) {
-            if (!context.Rsp) break;
-            context.Rip = *reinterpret_cast<DWORD64*>(context.Rsp);  // leaf function
-            context.Rsp += 8;
-        } else {
-            void* handler_data{};
-            DWORD64 frame{};
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, entry, &context, &handler_data, &frame, nullptr);
-        }
-        if (!context.Rip) break;
+    DWORD64 frames[12]{};
+    const int frame_count = walk_fault_stack(c, frames, 12);
+    for (int depth = 0; depth < frame_count; ++depth) {
         char where[300]{};
-        fault_describe(static_cast<std::uintptr_t>(context.Rip), where, sizeof(where));
+        fault_describe(static_cast<std::uintptr_t>(frames[depth]), where, sizeof(where));
         _snprintf_s(part, _TRUNCATE, "  < %s\r\n", where);
         add(part);
     }
@@ -3546,11 +3580,6 @@ LONG CALLBACK fault_logger(EXCEPTION_POINTERS* pointers) noexcept {
 }
 
 void install_fault_logger(HMODULE module) noexcept {
-    const HMODULE game = GetModuleHandleW(nullptr);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(game);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const std::uint8_t*>(game) + dos->e_lfanew);
-    g_game_base = reinterpret_cast<std::uintptr_t>(game);
-    g_game_end = g_game_base + nt->OptionalHeader.SizeOfImage;
     DWORD length = GetModuleFileNameW(module, g_fault_path, MAX_PATH);
     if (!length || length >= MAX_PATH) { g_fault_path[0] = 0; return; }
     wchar_t* slash = std::wcsrchr(g_fault_path, L'\\');

@@ -2256,6 +2256,13 @@ enum Id : std::size_t {
     keep_time_on_death,
     // Equipment: more memory (spell) slots, up to the game's 14 (r163, Nexus request by Gunin812)
     extra_memory_slots,
+    // Map & Travel: grace and NPC screens anywhere, buttons like Open level up (r165)
+    open_storage, open_spirit_upgrade, open_ashes_of_war, open_physick, open_flasks, open_smithing,
+    open_spells, open_great_rune, open_garments, open_remembrance,
+    time_morning, time_noon, time_night,
+    new_screens_beta,  // switch for the r165 screens above (beta)
+    // Survival / Equipment: flask upgrades and all gestures anywhere (r165, beta, same switch)
+    flask_charge, flask_potency, unlock_gestures,
     count
 };
 
@@ -2281,6 +2288,12 @@ constexpr Option toggle_on(const wchar_t* key) { return {key, Kind::toggle, 1, 0
 // A [General] switch read when the game starts (it changes how the menu is built).
 constexpr Option general_toggle(const wchar_t* key) {
     Option option = toggle(key);
+    option.general = true;
+    return option;
+}
+// The same, on by default.
+constexpr Option general_toggle_on(const wchar_t* key) {
+    Option option = toggle_on(key);
     option.general = true;
     return option;
 }
@@ -2431,6 +2444,11 @@ Option g_options[count]{
     slider(L"ItemPickupRadiusPercent", 100, 100, 500, 25),
     toggle(L"KeepTimeOnDeath"),
     slider(L"ExtraMemorySlots", 0, 0, 12, 1, L""),
+    toggle(L"OpenStorage"), toggle(L"OpenSpiritUpgrade"),
+    toggle(L"OpenAshesOfWar"), toggle(L"OpenPhysick"), toggle(L"OpenFlaskAllotment"), toggle(L"OpenSmithing"),
+    toggle(L"OpenSpells"), toggle(L"OpenGreatRune"), toggle(L"OpenGarments"), toggle(L"OpenRemembrance"),
+    toggle(L"PassTimeMorning"), toggle(L"PassTimeNoon"), toggle(L"PassTimeNight"), general_toggle_on(L"NewScreens"),  // [General]: not in profiles or restores
+    toggle(L"AddFlaskCharge"), toggle(L"StrengthenFlasks"), toggle(L"UnlockGestures"),
 };
 
 std::int16_t clamp_value(const Option& option, int value) noexcept {
@@ -3771,7 +3789,7 @@ void start_spirit_ashes() noexcept {
         log(message);
     }
     log(g_spirit_ashes_started
-            ? L"Several ashes at once (Multiple Spirit Ashes 1.0.0, built in) started."
+            ? L"Several ashes at once (Multiple Spirit Ashes, built in) started."
             : L"Several ashes at once unavailable: unsupported game version or MultipleSpiritAshes.dll is loaded.");
 }
 
@@ -4103,6 +4121,7 @@ void sync_weapon_effects() noexcept {
             {
                 std::vector<std::vector<std::uint8_t>> copies;
                 std::vector<std::pair<std::int32_t, const std::uint8_t*>> added;
+                bool copied[2][kWeaponEffectCount]{};  // [player, enemy][effect]
                 copies.reserve(kWeaponEffectCount * 2);
                 for (int pass = 0; pass < 2; ++pass)
                     for (std::size_t s = 0; s < kWeaponEffectCount; ++s) {
@@ -4117,14 +4136,20 @@ void sync_weapon_effects() noexcept {
                         copies.push_back(std::move(row));
                         added.push_back({(pass == 0 ? kPlayerEffectCopyId : kEnemyEffectCopyId) +
                             static_cast<std::int32_t>(s), copies.back().data()});
+                        copied[pass][s] = true;
                     }
                 bool retry{};
                 const bool made = !append_param_rows(L"SpEffectParam", 0x390, added, retry).empty();
+                // The table is not readable yet: try again next pass, for a while,
+                // then go on with the game's own effects.
+                static int append_tries = 0;
+                if (!made && retry && ++append_tries < 30) return;
+                // Only effects whose copy was really added use it (audit 5-12).
                 for (std::size_t s = 0; s < kWeaponEffectCount; ++s) {
-                    state.player_effect[s] = made && state.effect[s] > 0 ? kPlayerEffectCopyId + static_cast<std::int32_t>(s)
-                                                                         : state.effect[s];
-                    state.enemy_effect[s] = made && state.effect[s] > 0 ? kEnemyEffectCopyId + static_cast<std::int32_t>(s)
-                                                                        : state.effect[s];
+                    state.player_effect[s] = made && copied[0][s] ? kPlayerEffectCopyId + static_cast<std::int32_t>(s)
+                                                                  : state.effect[s];
+                    state.enemy_effect[s] = made && copied[1][s] ? kEnemyEffectCopyId + static_cast<std::int32_t>(s)
+                                                                 : state.effect[s];
                 }
                 log(made ? L"Weapon effects: copies that reach opponents only are in use (player: no players, no self)."
                          : L"Weapon effects: copies could not be added; the game's own effects are used.");
@@ -7795,6 +7820,9 @@ void sync_found_materials() noexcept {
             if (id > 0) materials.push_back(id);
         std::sort(materials.begin(), materials.end());
         materials.erase(std::unique(materials.begin(), materials.end()), materials.end());
+        // A retry (enemy lots not loaded yet) starts over, not on top (audit 5-12 b).
+        g_found.slots.clear();
+        g_found.original.clear();
         for (const wchar_t* lot : {L"ItemLotParam_map", L"ItemLotParam_enemy"}) {
             game::ParamTable table;
             if (!game::find_param(g_statics, lot, 0x98, table, nullptr)) {
@@ -7873,6 +7901,9 @@ DWORD WINAPI param_worker(void*) noexcept {
         sync_healing_aura();
         // First, so it classifies SpEffects before any buildup slider rescales them.
         sync_weapon_effects();
+        // It rebuilds SpEffectParam too (its copies): nothing may keep rows
+        // before that, or they point into the old table (audit 5-12).
+        if (!g_weapon_effects.ready && !g_weapon_effects.attempted) continue;
         sync_params();
         sync_loot();
         sync_travel();
@@ -9323,11 +9354,14 @@ void sync_great_rune() noexcept {
     if (!g_statics.game_data_man || !game::read(g_statics.game_data_man, manager) || !manager ||
         !game::read(manager + 0x8, data) || !data)
         return;
-    if (g_rune_arc_forced && g_rune_arc_forced != data) g_rune_arc_forced = 0;  // another character loaded
+    // Another character loaded: its Rune Arc state is its own, never taken
+    // back (audit 5-12 b).
+    const bool ours = g_rune_arc_forced == data;
+    if (g_rune_arc_forced && !ours) g_rune_arc_forced = 0;
     std::uint8_t active{};
     if (!game::read(data + 0xFF, active)) return;
     if (!want) {
-        if (active == 1) game::write<std::uint8_t>(data + 0xFF, 0);
+        if (active == 1 && ours) game::write<std::uint8_t>(data + 0xFF, 0);
         g_rune_arc_forced = 0;
         log(L"Great Rune without Rune Arc: off, Rune Arc state taken back.");
         return;
@@ -9915,6 +9949,25 @@ void set_death_hook(bool on) noexcept;  // enemy death hook, defined with dead_e
 extern "C" std::uint8_t nt_summon_melina();  // msa\src\melina.rs
 extern "C" std::uint8_t nt_set_melina_companion(std::uint8_t enabled);
 
+bool available(Id id) noexcept;
+
+// Buttons: they act once and go back to off. Profiles neither keep nor
+// replay them (a hand-edited profile with UnlockGestures=1 would act on load).
+bool is_action(Id id) noexcept {
+    switch (id) {
+    case ash_dismiss_all: case summon_melina:
+    case open_mirror: case open_level_up: case open_rebirth:
+    case open_storage: case open_spirit_upgrade: case open_ashes_of_war:
+    case open_physick: case open_flasks: case open_smithing:
+    case open_spells: case open_great_rune: case open_garments: case open_remembrance:
+    case time_morning: case time_noon: case time_night:
+    case flask_charge: case flask_potency: case unlock_gestures:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void apply(Id id) noexcept {
     AcquireSRWLockExclusive(&g_patch_lock);
     const auto on = [](Id i) { return g_options[i].value != 0; };
@@ -10037,11 +10090,25 @@ void apply(Id id) noexcept {
         break;
     case shop_weapon_level: case shop_spirit_level: case shop_item_price: break;  // read when a shop opens
     case open_mirror: case open_level_up: case open_rebirth:
+    case open_storage: case open_spirit_upgrade: case open_ashes_of_war:
+    case open_physick: case open_flasks: case open_smithing:
+    case open_spells: case open_great_rune: case open_garments: case open_remembrance:
+    case time_morning: case time_noon: case time_night:
+    case flask_charge: case flask_potency: case unlock_gestures:
         // Buttons like Dismiss all: the screen opens on the next game frame
-        // (talk-script commands, msa\src\game_menus.rs).
-        if (on(id)) {
-            const int kind = id == open_mirror ? 1 : id == open_level_up ? 2 : 3;
-            const bool queued = spirit_ashes::open_game_menu(kind);
+        // (talk-script commands, msa\src\game_menus.rs GAME_MENU_*).
+        // The menu rows are built once, so turning New screens off later
+        // leaves them clickable: check the switch here too (audit 5-12).
+        if (on(id) && !available(id)) {
+            log(L"Game menu: off with New screens (beta), or not available; nothing opened.");
+        } else if (on(id)) {
+            const int kind = id == open_mirror ? 1 : id == open_level_up ? 2 : id == open_rebirth ? 3
+                : id >= flask_charge ? 19 + static_cast<int>(id - flask_charge)  // GAME_MENU_FLASK_CHARGE and on
+                : 5 + static_cast<int>(id - open_storage);  // GAME_MENU_STORAGE and on
+            // From a hotkey it opens only with no other menu open (0x100,
+            // GAME_MENU_FROM_HOTKEY); from the F11 list, over that list.
+            const bool queued =
+                spirit_ashes::open_game_menu(kind | (hotkeys::running_on_this_thread() ? 0x100 : 0));
             wchar_t message[120]{};
             swprintf_s(message, L"Game menu %d: %s (last result %d).", kind,
                 queued ? L"requested" : L"not available", spirit_ashes::game_menu_last_result());
@@ -10102,6 +10169,7 @@ void apply(Id id) noexcept {
         }
         break;
     case set_time: case time_hour: case freeze_time: case keep_time_on_death: break;  // time_worker
+    case new_screens_beta: break;  // read by available()
     case set_weather: case weather_type: break;  // weather_worker
     case torrent_speed: case torrent_jump_speed: break;  // jump_worker
     case dodge_frames: case parry_frames: case knockdown_invincible: case item_super_armor:
@@ -10180,8 +10248,15 @@ bool available(Id id) noexcept {
         return g_spirit_ashes_started;
     case refresh_rate: return g_fullscreen_cap.ready;
     case skip_intro: return g_intro.ready;
-    case open_mirror: case open_level_up: case open_rebirth:
+    case open_mirror: case open_level_up: case open_rebirth: case new_screens_beta:
         return g_statics.layout_2_7_1 && g_statics.world_chr_man;
+    case open_storage: case open_spirit_upgrade: case open_ashes_of_war:
+    case open_physick: case open_flasks: case open_smithing:
+    case open_spells: case open_great_rune: case open_garments: case open_remembrance:
+    case time_morning: case time_noon: case time_night:
+    case flask_charge: case flask_potency: case unlock_gestures:
+        // r165 screens, still beta: all off with the New screens switch.
+        return g_statics.layout_2_7_1 && g_statics.world_chr_man && value_of(new_screens_beta) != 0;
     case summon_melina: case melina_companion: return false;  // work in progress, separate mod
     case dialog_yes_default: return g_dialog_yes_data != nullptr;
     case extended_ranges: case highlight_changed: return !g_config_path.empty();
@@ -10267,7 +10342,9 @@ bool available(Id id) noexcept {
 }
 
 // [General] <key> = 1, or the optional package's marker file beside the INI
-// (so installing a package never replaces the user's NativeTweaks.ini).
+// (so installing a package never replaces the user's NativeTweaks.ini). The
+// shipped INI already has the key at 0, so the marker must win over it; to
+// turn the option off, the package's marker file is removed.
 bool optional_feature(const wchar_t* key, const wchar_t* marker_name) noexcept {
     if (g_config_path.empty()) return false;
     if (GetPrivateProfileIntW(L"General", key, 0, g_config_path.c_str()) != 0) return true;
@@ -12682,7 +12759,7 @@ struct Texts {
 };
 
 const Texts kEnglish{
-    {L"Vanilla Settings", L"Extra options for Elden Ring itself. Changes apply instantly. Offline only (EAC off). Options marked (beta) may not always work."},
+    {L"Vanilla Settings", L"Extra options for Elden Ring itself. Most changes apply instantly; the help says when one needs a restart. Offline only (EAC off). Options marked (beta) may not always work."},
     {
         {L"Survival", L"Invincibility, no death, fall damage, maximum HP, FP and stamina, regeneration and flasks."},
         {L"Equipment", L"Equipment and weapon weight, stat requirements, spell slots, carry limits and helmet."},
@@ -12910,6 +12987,23 @@ const Texts kEnglish{
         {L"Item pickup radius (%)", L"How far away you can pick up items, loot corpses, gather materials and retrieve your lost runes: 300% is three times as far. Chests, doors, levers, graces and talking keep their reach. Applies at once."},
         {L"Keep the time on death", L"When you die, the time of day stays as it was instead of moving on: night is still night after you respawn. Works with Set time of day and Freeze time. Resting and passing time at a grace work as usual."},
         {L"Extra memory slots", L"More memory slots for spells, on top of those from Memory Stones and talismans. The game holds at most 14 (Memory Stones and the Moon of Nokstella give up to 12): with 12 extra, all 14 are open from the start. Nothing is written to the save: back at 0 the game counts as before, and spells already memorized in the extra slots stay until you change them at a grace. Applies at once."},
+        {L"Storage chest", L"Opens the storage chest of a Site of Grace anywhere. Use it out of combat."},
+        {L"Upgrade spirit ashes", L"Opens Roderika's spirit ash upgrade anywhere, with your Grave and Ghost Glovewort. Use it out of combat."},
+        {L"Ashes of War", L"Opens the Ashes of War screen of a Site of Grace anywhere, to change a weapon's skill or affinity. Use it out of combat."},
+        {L"Mix Wondrous Physick", L"Opens the Flask of Wondrous Physick mixing screen of a Site of Grace anywhere. Use it out of combat."},
+        {L"Allot flasks", L"Opens the flask allotment of a Site of Grace anywhere, to share charges between the Crimson and Cerulean flasks. It does not refill them. Use it out of combat."},
+        {L"Smithing", L"Opens Smithing Master Hewg's smithing anywhere, to upgrade weapons to any level with your Smithing Stones and Somber Smithing Stones. Use it out of combat."},
+        {L"Memorize spells", L"Opens the spell memory of a Site of Grace anywhere, to change your sorceries and incantations. Use it out of combat."},
+        {L"Great Rune", L"Opens the Great Rune choice of a Site of Grace anywhere. Use it out of combat."},
+        {L"Alter garments", L"Opens garment alteration anywhere, as at a Site of Grace, without the Tailoring Tools. It also unlocks for this character the boss garments that need the Gold Sewing Needle. Use it out of combat."},
+        {L"Remembrances", L"Opens Finger Reader Enia's remembrance exchange anywhere. Use it out of combat."},
+        {L"Until morning", L"Passes time until morning, as at a Site of Grace. Use it out of combat."},
+        {L"Until noon", L"Passes time until noon, as at a Site of Grace. Use it out of combat."},
+        {L"Until nightfall", L"Passes time until nightfall, as at a Site of Grace. Use it out of combat."},
+        {L"New screens (beta)", L"Turns on the newer screens anywhere: storage chest, spirit ash upgrade, Ashes of War, Wondrous Physick, flask allotment, smithing, spells, Great Rune, garments, remembrances, passing time, flask upgrades and gestures. They are still being tested; turn this off if one of them gives you trouble. Off, they do nothing at once; the menu greys them out after a restart. Profiles and restores leave this switch as it is."},
+        {L"Add flask charge", L"Adds a charge to the Flask of Crimson Tears for Golden Seeds, as at a Site of Grace, and fills your flasks. Use it out of combat."},
+        {L"Strengthen flasks", L"Uses a Sacred Tear to make your flasks heal more, as at a Site of Grace, and fills them. Use it out of combat."},
+        {L"Unlock all gestures", L"Gives you at once every gesture you can find in the game, base game and Shadow of the Erdtree, with a single notice. Pre-order gestures (The Ring, Ring of Miquella) and cut ones are left out."},
     },
     {L"Restore game defaults", L"Turn every vanilla option off and restore the original game values."},
     {L"Restore defaults", L"Restore the options on this page to the original game values."},
@@ -12917,7 +13011,7 @@ const Texts kEnglish{
 };
 
 const Texts kSpanish{
-    {L"Ajustes vanilla", L"Opciones extra del propio Elden Ring. Se aplican al momento. Solo sin conexión (EAC desactivado). Las opciones marcadas (beta) pueden no funcionar siempre."},
+    {L"Ajustes vanilla", L"Opciones extra del propio Elden Ring. Casi todas se aplican al momento; la ayuda avisa cuando una necesita reiniciar. Solo sin conexión (EAC desactivado). Las opciones marcadas (beta) pueden no funcionar siempre."},
     {
         {L"Supervivencia", L"Invencibilidad, no morir, daño por caída, vida, PC y aguante máximos, regeneración y frascos."},
         {L"Equipo", L"Peso del equipo y de las armas, requisitos de atributos, ranuras de hechizos, límite de objetos y casco."},
@@ -13049,7 +13143,7 @@ const Texts kSpanish{
         {L"Efectos también en enemigos", L"Enemigos, PNJ y cenizas espirituales también aplican los efectos de arma activados arriba. Hace el juego más difícil."},
         {L"Quitar inmunidades enemigas", L"Los enemigos inmunes a veneno, putrefacción, hemorragia, congelación o sueño pasan a tener una resistencia normal, también los que tienen la inmunidad por un efecto propio, como las gárgolas y los avatares del Árbol Áureo. Locura y muerte siguen afectando solo a personajes tipo jugador. Se aplica a los enemigos cargados después: descansa en una gracia."},
         {L"Curación del frasco carmesí (%)", L"Escala la vida que restaura el frasco de lágrimas carmesí, en todos sus niveles de mejora. 0% no cura."},
-        {L"PF del frasco cerúleo (%)", L"Escala los PF que restaura el frasco de lágrimas cerúleas, en todos sus niveles de mejora. 0% no restaura."},
+        {L"PC del frasco cerúleo (%)", L"Escala los PC que restaura el frasco de lágrimas cerúleas, en todos sus niveles de mejora. 0% no restaura."},
         {L"Coste de aguante de hechizos (%)", L"Escala el aguante que gastan hechicerías y encantamientos, también al cargarlos."},
         {L"Hechizos en una sola ranura", L"Los hechizos que ocupan 2 o 3 ranuras de memoria pasan a ocupar 1. El resto no cambia."},
         {L"Ignorar requisitos de hechizos", L"Lanza hechizos sin la Inteligencia ni la Fe que piden. No incluye los requisitos de Arcano."},
@@ -13145,6 +13239,23 @@ const Texts kSpanish{
         {L"Radio para recoger objetos (%)", L"Desde cuán lejos puedes recoger objetos, saquear cadáveres, recolectar materiales y recuperar tus runas perdidas: al 300 % el triple. Cofres, puertas, palancas, gracias y conversaciones mantienen su alcance. Se aplica al momento."},
         {L"Conservar la hora al morir", L"Al morir, la hora del día se queda como estaba en vez de avanzar: si era de noche, sigue siendo de noche al reaparecer. Funciona junto con Fijar hora del día y Congelar el tiempo. Descansar y pasar el tiempo en una gracia funcionan como siempre."},
         {L"Ranuras de memoria extra", L"Más ranuras de memoria para hechizos, además de las de las Piedras de memoria y los talismanes. El juego admite como mucho 14 (las Piedras de memoria y la Luna de Nokstella dan hasta 12): con 12 extra, las 14 están abiertas desde el principio. No se escribe nada en la partida: a 0 el juego cuenta como antes, y los hechizos ya memorizados en las ranuras extra se quedan hasta que los cambies en una gracia. Se aplica al momento."},
+        {L"Cofre de almacenamiento", L"Abre el cofre de almacenamiento de una gracia en cualquier lugar. Úsalo fuera de combate."},
+        {L"Mejorar cenizas de espíritu", L"Abre la mejora de cenizas de espíritu de Roderika en cualquier lugar, con los materiales que tengas. Úsalo fuera de combate."},
+        {L"Cenizas de guerra", L"Abre la pantalla de cenizas de guerra de una gracia en cualquier lugar, para cambiar la habilidad o la afinidad de un arma. Úsalo fuera de combate."},
+        {L"Mezclar el Frasco de lágrimas maravillosas", L"Abre la mezcla del Frasco de lágrimas maravillosas de una gracia en cualquier lugar. Úsalo fuera de combate."},
+        {L"Repartir frascos", L"Abre el reparto de frascos de una gracia en cualquier lugar, para repartir las cargas entre el Frasco de lágrimas carmesí y el cerúleo. No los rellena. Úsalo fuera de combate."},
+        {L"Herrería", L"Abre la herrería del maestro herrero Hewg en cualquier lugar, para mejorar armas a cualquier nivel con tus piedras de forja y piedras de forja sombrías. Úsalo fuera de combate."},
+        {L"Memorizar hechizos", L"Abre la memoria de hechizos de una gracia en cualquier lugar, para cambiar tus hechizos y encantamientos. Úsalo fuera de combate."},
+        {L"Gran runa", L"Abre la elección de gran runa de una gracia en cualquier lugar. Úsalo fuera de combate."},
+        {L"Modificar ropa", L"Abre la modificación de ropa en cualquier lugar, como en una gracia, sin las herramientas de sastre. También desbloquea para este personaje la ropa de jefes que necesita la aguja de coser de oro. Úsalo fuera de combate."},
+        {L"Recuerdos", L"Abre el canje de recuerdos de Enia, la lectora de dedos, en cualquier lugar. Úsalo fuera de combate."},
+        {L"Hasta la mañana", L"Pasa el tiempo hasta la mañana, como en una gracia. Úsalo fuera de combate."},
+        {L"Hasta el mediodía", L"Pasa el tiempo hasta el mediodía, como en una gracia. Úsalo fuera de combate."},
+        {L"Hasta el anochecer", L"Pasa el tiempo hasta el anochecer, como en una gracia. Úsalo fuera de combate."},
+        {L"Pantallas nuevas (beta)", L"Activa las pantallas nuevas en cualquier lugar: cofre, mejora de cenizas, cenizas de guerra, Physick, reparto de frascos, herrería, hechizos, gran runa, ropa, recuerdos, pasar el tiempo, mejoras de frascos y gestos. Aún están en pruebas; desactívalo si alguna te da problemas. Apagado, dejan de funcionar al momento; el menú las muestra en gris tras reiniciar. Los perfiles y las restauraciones no cambian este interruptor."},
+        {L"Añadir carga al frasco", L"Añade una carga al Frasco de lágrimas carmesí a cambio de semillas doradas, como en una gracia, y llena tus frascos. Úsalo fuera de combate."},
+        {L"Potenciar frascos", L"Usa una lágrima sagrada para que tus frascos curen más, como en una gracia, y los llena. Úsalo fuera de combate."},
+        {L"Desbloquear todos los gestos", L"Te da de golpe, con un solo aviso, todos los gestos que se pueden encontrar en el juego, base y Shadow of the Erdtree. Quedan fuera los de reserva (The Ring, Ring of Miquella) y los recortados."},
     },
     {L"Restaurar valores del juego", L"Desactiva todas las opciones vanilla y restaura los valores originales del juego."},
     {L"Restablecer valores", L"Devuelve las opciones de esta página a los valores originales del juego."},
@@ -13152,7 +13263,7 @@ const Texts kSpanish{
 };
 
 const Texts kChinese{
-    {L"原版设置", L"艾尔登法环本体的额外选项。更改立即生效。仅限离线（关闭 EAC）。标有（测试版）的选项可能并非总是有效。"},
+    {L"原版设置", L"艾尔登法环本体的额外选项。大多数更改立即生效；需要重启的选项会在说明中注明。仅限离线（关闭 EAC）。标有（测试版）的选项可能并非总是有效。"},
     {
         {L"生存", L"无敌、不会死亡、坠落伤害、最大血量、FP 与精力、回复和圣杯瓶。"},
         {L"装备", L"装备与武器重量、能力值需求、法术栏位、携带上限和头盔。"},
@@ -13375,11 +13486,28 @@ const Texts kChinese{
         {L"敌人追击距离（%）", L"敌人离开原位追击你多远才会放弃并返回：300% 即三倍距离。失去视线后它们也会按同样比例更久地记住你，不会中途放弃；视觉和听觉范围不变。它们仍会在无法行走的地方停下（洞口、悬崖、区域边缘）。更改后在赐福处休息或重新载入区域以确保生效。"},
         {L"普通骨灰同时上限", L"开启“同时召唤多个骨灰”时：普通骨灰（用坟地钟形花强化）同时最多存在的数量。再召唤一个时，其中一个会短暂淡出离开；名人骨灰不受影响。0 = 无上限。"},
         {L"名人骨灰同时上限", L"开启“同时召唤多个骨灰”时：名人骨灰（用灵魂坟地钟形花强化，如仿身泪滴、黑刀蒂秋）同时最多存在的数量。再召唤一个时，其中一个会短暂淡出离开；普通骨灰不受影响。0 = 无上限。"},
-        {L"随处召唤托雷特", L"灵马哨笛在游戏禁止骑马的地方也能使用：传说地下城、洞窟、地下墓地、室内和头目战场地。托雷特仍需要足够的空间出现和可站立的地面。剧情场景可能不适应托雷特：如果出错请关闭。立即生效。"},
+        {L"随处召唤灵马", L"灵马哨笛在游戏禁止骑马的地方也能使用：传说地下城、洞窟、地下墓地、室内和头目战场地。灵马仍需要足够的空间出现和可站立的地面。剧情场景可能不适应灵马：如果出错请关闭。立即生效。"},
         {L"无需卢恩弧的大卢恩", L"装备的大卢恩一直生效，就像使用了卢恩弧，死亡后也会自动恢复。照常在赐福处更换大卢恩。游戏会在存档中保存卢恩弧状态；关闭时只撤销本选项设置的状态，因此期间使用的卢恩弧也会失去。约一秒内生效。"},
         {L"拾取范围 (%)", L"可以从多远拾取物品、搜刮尸体、采集材料和取回遗失的卢恩：300% 为三倍距离。宝箱、门、拉杆、赐福和对话保持原有范围。立即生效。"},
         {L"死亡时保留时间", L"死亡后，一天中的时间保持不变，不会推进：如果是夜晚，重生后仍是夜晚。可与“设定时间”和“冻结时间”同时使用。在赐福处休息和让时间流逝照常有效。"},
         {L"额外记忆栏", L"在记忆石和护符提供的记忆栏之外，再增加法术记忆栏。游戏最多支持 14 个（记忆石和诺克史黛拉的月亮最多提供 12 个）：额外 12 个时，从一开始 14 个全部开放。不会写入存档：设为 0 后，游戏按原样计算，已记忆在额外记忆栏中的法术会保留，直到你在赐福处更换。立即生效。"},
+        {L"储藏箱", L"随时随地打开赐福处的储藏箱。请在战斗外使用。"},
+        {L"强化骨灰", L"随时随地打开罗德莉卡的骨灰强化，使用你的墓地铃兰和灵魂铃兰。请在战斗外使用。"},
+        {L"战灰", L"随时随地打开赐福处的战灰界面，更换武器的战技或质变。请在战斗外使用。"},
+        {L"调配奇妙露滴圣杯瓶", L"随时随地打开赐福处的奇妙露滴圣杯瓶调配界面。请在战斗外使用。"},
+        {L"分配圣杯瓶", L"随时随地打开赐福处的圣杯瓶分配界面，在红色和蓝色圣杯瓶之间分配次数。不会补充次数。请在战斗外使用。"},
+        {L"锻造", L"随时随地打开锻造大师修古的锻造界面，用锻造石和暗沉锻造石将武器强化到任意等级。请在战斗外使用。"},
+        {L"记忆魔法", L"随时随地打开赐福处的记忆魔法界面，更换魔法和祷告。请在战斗外使用。"},
+        {L"大卢恩", L"随时随地打开赐福处的大卢恩选择界面。请在战斗外使用。"},
+        {L"修改服装", L"随时随地打开服装修改界面，与赐福处相同，无需裁缝工具。还会为此角色解锁需要黄金缝针的头目服装。请在战斗外使用。"},
+        {L"追忆", L"随时随地打开指头解读师伊妮的追忆交换界面。请在战斗外使用。"},
+        {L"直到早晨", L"像在赐福处一样，让时间流逝到早晨。请在战斗外使用。"},
+        {L"直到中午", L"像在赐福处一样，让时间流逝到中午。请在战斗外使用。"},
+        {L"直到傍晚", L"像在赐福处一样，让时间流逝到傍晚。请在战斗外使用。"},
+        {L"新界面（测试版）", L"开启较新的随时界面：储存箱、骨灰强化、战灰、奇妙圣杯瓶、圣杯瓶分配、锻造、魔法、大卢恩、服装、追忆、时间流逝、圣杯瓶强化和动作。仍在测试中；如果其中某个出现问题，请关闭此项。关闭后立即停止生效；重启游戏后菜单会将其显示为灰色。配置档和恢复默认不会改变此开关。"},
+        {L"增加圣杯瓶次数", L"像在赐福处一样，用黄金种子为红色圣杯瓶增加一次使用次数，并装满圣杯瓶。请在战斗外使用。"},
+        {L"强化圣杯瓶", L"像在赐福处一样，用圣杯露滴提高圣杯瓶的恢复量，并装满圣杯瓶。请在战斗外使用。"},
+        {L"解锁全部动作", L"一次获得游戏中（本体与黄金树幽影）所有可以找到的动作，只显示一个提示。预购动作（The Ring、Ring of Miquella）和被删减的动作不包括在内。"},
     },
     {L"恢复游戏默认值", L"关闭所有原版选项并恢复游戏原始数值。"},
     {L"恢复默认值", L"将本页的选项恢复为游戏原始数值。"},
@@ -13390,9 +13518,9 @@ const Texts kChinese{
 struct Layout { Category category; std::initializer_list<Id> ids; };
 const Layout kLayout[]{
     {cat_survival, {god_mode, no_death, no_fall_damage, max_hp, max_fp, max_stamina, hp_regen_points, healing_aura,
-        fp_regen_points, stamina_regen_points, flask_hp, flask_fp}},
+        fp_regen_points, stamina_regen_points, flask_hp, flask_fp, flask_charge, flask_potency}},
     {cat_equipment, {equip_weight, weapon_weight, weapon_requirements, spell_no_requirements, spell_one_slot,
-        extra_memory_slots, carry_max, hide_helmet, drop_any, drop_key_items}},
+        extra_memory_slots, carry_max, hide_helmet, drop_any, drop_key_items, unlock_gestures}},
     {cat_resources, {infinite_stamina, infinite_fp, infinite_items, infinite_arrows, stamina_cost,
         spell_fp_cost, spell_stamina_cost, skill_fp_cost}},
     {cat_movement, {speed_global, speed_attack, speed_skill, speed_spell, speed_roll, speed_move, speed_walk, speed_run, speed_sprint,
@@ -13423,8 +13551,11 @@ const Layout kLayout[]{
     {cat_runes, {rune_loss_off, runes_gained, loot_drop, materials_found, pickup_radius, shop_price, upgrade_cost, upgrade_free, craft_free,
         craft_in_combat}},
     {cat_item_shop, {shop_weapon_level, shop_spirit_level, shop_item_price}},
-    {cat_map, {all_graces, reveal_map, map_in_combat, fast_travel_anywhere, torrent_anywhere, open_mirror, open_level_up, open_rebirth}},
-    {cat_world, {set_time, time_hour, freeze_time, keep_time_on_death, set_weather, weather_type}},
+    {cat_map, {all_graces, reveal_map, map_in_combat, fast_travel_anywhere, torrent_anywhere, open_mirror, open_level_up, open_rebirth,
+        new_screens_beta, open_storage, open_spirit_upgrade, open_ashes_of_war, open_physick, open_flasks, open_smithing,
+        open_spells, open_great_rune, open_garments, open_remembrance}},
+    {cat_world, {set_time, time_hour, freeze_time, keep_time_on_death, time_morning, time_noon, time_night,
+        set_weather, weather_type}},
     {cat_camera, {fov_enabled, fov_percent, camera_distance, camera_rotate_off, camera_reset_off, enemies_no_lock_on,
         lock_on_distance, camera_shake_off}},
     {cat_image, {vignette_off, chromatic_off, sharpen_off, aa_off, motion_blur_off, dof_off, animation_distance,
@@ -13531,7 +13662,8 @@ void hotkey_log(const wchar_t* message) noexcept {
 
 // Profiles live in DLLs\NativeTweaks\profiles\vanilla\Slot<N>.ini as UTF-16
 // INI files: [Profile] Name=..., [Vanilla] the same keys as NativeTweaks.ini.
-constexpr int kProfileSlots = 5;
+// Ten since r165 (Nexus request by Ozzfan94); slots 6-10 start empty.
+constexpr int kProfileSlots = 10;
 std::string g_profile_language = "en";  // last language the rows were built in
 
 std::wstring profile_folder() {
@@ -13570,7 +13702,7 @@ bool write_profile(int slot) {
     std::wstring text = L"\xFEFF; NativeTweaks Vanilla Settings profile. Edit Name freely; keys left out\r\n"
         L"; are not changed when the profile is loaded.\r\n[Profile]\r\nName=" + name + L"\r\n[Vanilla]\r\n";
     for (std::size_t i = 0; i < count; ++i)
-        if (!g_options[i].general)
+        if (!g_options[i].general && !is_action(static_cast<Id>(i)))
             text += std::wstring(g_options[i].key) + L"=" + std::to_wstring(g_options[i].value) + L"\r\n";
     if (g_extended)
         for (const Scale& scale : g_scales)
@@ -13608,6 +13740,9 @@ bool load_profile_slot(int slot) noexcept {
         const DWORD length = GetPrivateProfileSectionW(L"Vanilla", section.data(),
             static_cast<DWORD>(section.size()), path.c_str());
         // Scales first, so the slider values that follow are read at x1..x100.
+        // A profile saved with Extended ranges off has no scale keys: its
+        // values are at x1, not at whatever scale is set now (audit 5-12 b).
+        std::vector<bool> scaled(static_cast<std::size_t>(count), false);
         for (int pass = 0; pass < 2; ++pass) {
             for (const wchar_t* line = section.data(); line < section.data() + length && *line;
                  line += std::wcslen(line) + 1) {
@@ -13619,12 +13754,18 @@ bool load_profile_slot(int slot) noexcept {
                 int value{};
                 if (!parse_profile_int(value_text.c_str(), value)) continue;
                 if (Scale* const scale = find_scale(key)) {
-                    if (pass == 0 && value >= 0 && value < static_cast<int>(kScaleCount))
+                    if (pass == 0 && value >= 0 && value < static_cast<int>(kScaleCount)) {
                         set_scale_index(*scale, static_cast<std::uint8_t>(value));
+                        scaled[static_cast<std::size_t>(scale->id)] = true;
+                    }
                     continue;
                 }
                 const Id id = find_option(key);
-                if (pass == 1 && id < count && !g_options[id].general) (void)set_option_raw(id, value);
+                if (pass == 1 && id < count && !g_options[id].general && !is_action(id)) {
+                    if (Scale* const own = scale_of(id); own && !scaled[static_cast<std::size_t>(id)])
+                        set_scale_index(*own, 0);
+                    (void)set_option_raw(id, value);
+                }
             }
         }
         request_save();
@@ -13638,12 +13779,15 @@ bool load_profile_slot(int slot) noexcept {
 // Hotkeys name a profile by slot number ("1", "Slot1") or by its Name.
 bool hotkey_load_profile(std::wstring_view name) noexcept {
     try {
+        // Slot numbers first, then names: a slot named "2" must not take
+        // the hotkey meant for slot 2 (audit 5-12).
         for (int slot = 1; slot <= kProfileSlots; ++slot) {
             const std::wstring number = std::to_wstring(slot);
-            if (same_key(name, number) || same_key(name, L"Slot" + number) ||
-                (!profile_name(slot).empty() && same_key(name, profile_name(slot)))) {
-                return load_profile_slot(slot);
-            }
+            if (same_key(name, number) || same_key(name, L"Slot" + number)) return load_profile_slot(slot);
+        }
+        for (int slot = 1; slot <= kProfileSlots; ++slot) {
+            const std::wstring own = profile_name(slot);
+            if (!own.empty() && same_key(name, own)) return load_profile_slot(slot);
         }
     } catch (...) {
     }
@@ -13665,19 +13809,19 @@ struct ProfileTexts {
 };
 
 const ProfileTexts kProfileEnglish{
-    L"Profiles", L"Save all Vanilla Settings in one of five slots and load them later, here or with a hotkey ([Hotkeys] Profile.1 = Ctrl+1 in NativeTweaks.ini).",
+    L"Profiles", L"Save all Vanilla Settings in one of ten slots and load them later, here or with a hotkey ([Hotkeys] Profile.1 = Ctrl+1 in NativeTweaks.ini).",
     L"Load: ", L"Apply every option saved in this slot. Profiles are stored in DLLs\\NativeTweaks\\profiles\\vanilla; you can rename them there.",
     L"Save to slot ", L"Store the current Vanilla Settings in this slot, replacing what it held.",
     L"(empty)", L"Profile saved.", L"Profile loaded.", L"This slot is empty. Save a profile in it first.",
     L"The profile could not be saved."};
 const ProfileTexts kProfileSpanish{
-    L"Perfiles", L"Guarda todos los ajustes vanilla en una de cinco ranuras y cárgalos después, aquí o con un atajo ([Hotkeys] Profile.1 = Ctrl+1 en NativeTweaks.ini).",
+    L"Perfiles", L"Guarda todos los ajustes vanilla en una de diez ranuras y cárgalos después, aquí o con un atajo ([Hotkeys] Profile.1 = Ctrl+1 en NativeTweaks.ini).",
     L"Cargar: ", L"Aplica todas las opciones guardadas en esta ranura. Los perfiles se guardan en DLLs\\NativeTweaks\\profiles\\vanilla; allí puedes renombrarlos.",
     L"Guardar en ranura ", L"Guarda los ajustes vanilla actuales en esta ranura y reemplaza lo que tenía.",
     L"(vacía)", L"Perfil guardado.", L"Perfil cargado.", L"Esta ranura está vacía. Guarda antes un perfil en ella.",
     L"No se pudo guardar el perfil."};
 const ProfileTexts kProfileChinese{
-    L"配置档", L"将所有原版设置保存到五个槽位之一，之后可在此处或用快捷键加载（NativeTweaks.ini 中 [Hotkeys] Profile.1 = Ctrl+1）。",
+    L"配置档", L"将所有原版设置保存到十个槽位之一，之后可在此处或用快捷键加载（NativeTweaks.ini 中 [Hotkeys] Profile.1 = Ctrl+1）。",
     L"加载：", L"应用此槽位保存的所有选项。配置档保存在 DLLs\\NativeTweaks\\profiles\\vanilla，可在那里重命名。",
     L"保存到槽位 ", L"将当前原版设置保存到此槽位，替换原有内容。",
     L"（空）", L"配置档已保存。", L"配置档已加载。", L"此槽位为空。请先保存配置档。",
@@ -14701,7 +14845,8 @@ std::wstring option_help(std::string_view lang, Id i) {
     const std::wstring hotkey = hotkeys::hotkey_for(g_options[i].key);
     if (!hotkey.empty()) {
         if (lang == "es") help += L" Atajo: " + hotkey + L".";
-        else if (lang == "zh" || lang == "zht") help += L" 快捷键：" + hotkey + L"。";
+        else if (lang == "zh") help += L" 快捷键：" + hotkey + L"。";
+        else if (lang == "zht") help += L" 快捷鍵：" + hotkey + L"。";
         else help += L" Hotkey: " + hotkey + L".";
     }
     for (std::size_t c = 0; c < kAnimCategories; ++c) {
@@ -14741,18 +14886,31 @@ void ERUI_CALL give_runes_changed(void*, const ERUI_TextInputChangeContext* cont
     log(message);
 }
 
+// Traditional Chinese through the same converter as the rest of the menu, and
+// tracked so a language switch in game updates it (audit 5-12 b).
+live_text::Texts give_runes_texts(std::string_view l) {
+    const bool es = l == "es", zh = l == "zh" || l == "zht";
+    return {maybe_traditional(l, es ? L"Dar runas" : zh ? L"给予卢恩" : L"Give runes"),
+        maybe_traditional(l,
+            es ? L"Escribe una cantidad y confírmala: se suma a las runas que llevas (hasta 999.999.999). Hace falta una partida cargada."
+               : zh ? L"输入数量并确认：会加到你携带的卢恩上（最多 999,999,999）。需要已载入存档。"
+                    : L"Type an amount and confirm it: it is added to the runes you carry (up to 999,999,999). Needs a loaded game."),
+        {}, {}};
+}
+
 void add_give_runes_row(erui::Page& page, std::string_view l) noexcept {
     const bool es = l == "es", zh = l == "zh" || l == "zht";
+    const std::wstring placeholder = maybe_traditional(l, es ? L"Cantidad" : zh ? L"数量" : L"Amount");
     erui::TextInputOptions options{};
-    options.placeholder = es ? L"Cantidad" : zh ? L"数量" : L"Amount";
+    options.placeholder = placeholder;
     options.maximum_length = 10;
-    const erui::RowHandle row = page.add_text_input(
-        es ? L"Dar runas" : zh ? L"给予卢恩" : L"Give runes",
-        es ? L"Escribe una cantidad y confírmala: se suma a las runas que llevas (hasta 999.999.999). Hace falta una partida cargada."
-           : zh ? L"输入数量并确认：会加到你携带的卢恩上（最多 999,999,999）。需要已载入存档。"
-                : L"Type an amount and confirm it: it is added to the runes you carry (up to 999,999,999). Needs a loaded game.",
-        options, &give_runes_changed, nullptr);
-    if (row == ERUI_INVALID_ROW) log(L"Give runes: the text box could not be added.");
+    const live_text::Texts texts = give_runes_texts(l);
+    const erui::RowHandle row = page.add_text_input(texts.label, texts.help, options, &give_runes_changed, nullptr);
+    if (row == ERUI_INVALID_ROW) {
+        log(L"Give runes: the text box could not be added.");
+        return;
+    }
+    live_text::track_row(row, [](const char* language) { return give_runes_texts(language); });
 }
 
 void add_npc_spawner_pages(erui::Page& parent) noexcept {

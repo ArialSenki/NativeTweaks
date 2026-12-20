@@ -444,6 +444,10 @@ pub(crate) fn update_damage_by_count(
         return;
     };
     let reduction = settings().damage_reduction_percent as f32;
+    // Nothing applied and nothing to apply: skip the per-frame set.
+    if damage.carrier.is_none() && !(settings().enabled && reduction > 0.0) {
+        return;
+    }
     // Only the player's own Ashes count (not a co-op partner's).
     let own_live = manager
         .groups

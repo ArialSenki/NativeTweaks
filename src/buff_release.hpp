@@ -8,7 +8,12 @@
 // Active effects (fromsoftware-rs SpecialEffect / SpecialEffectEntry):
 // ChrIns+0x178 -> SpecialEffect, first entry at +0x8; an entry holds its
 // SpEffectParam row at +0x0, the next entry at +0x30, the time left at +0x40
-// and its full length at +0x48.
+// and again at +0x44, and its full length at +0x48.
+//
+// r165 (Nexus, Ozzfan94: still permanent after r164): a timed buff counts
+// down both +0x40 and +0x44 (20.3/20.3 of 30 s in game), and a permanent one
+// holds -1 in both. r164 only wrote +0x40, so +0x44 stayed at -1 and the
+// buff never ended; with both written it ends on time.
 #pragma once
 
 #include <algorithm>
@@ -23,6 +28,7 @@ constexpr std::ptrdiff_t kFirstEntry = 0x8;
 constexpr std::ptrdiff_t kEntryRow = 0x0;
 constexpr std::ptrdiff_t kEntryNext = 0x30;
 constexpr std::ptrdiff_t kEntryTimeLeft = 0x40;
+constexpr std::ptrdiff_t kEntryTimeLeft2 = 0x44;  // fromsoftware-rs unk_removal_timer
 constexpr std::ptrdiff_t kEntryLength = 0x48;
 // A player carries a few dozen effects; this only stops a broken list.
 constexpr int kMaxEntries = 1024;
@@ -55,6 +61,7 @@ std::size_t release(std::uintptr_t effects, const std::vector<std::uintptr_t>& r
                 const float seconds = std::max(found->second, kShortest);
                 write(entry + kEntryLength, seconds);
                 write(entry + kEntryTimeLeft, seconds);
+                write(entry + kEntryTimeLeft2, seconds);
                 ++changed;
             }
         }

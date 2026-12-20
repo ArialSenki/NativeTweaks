@@ -34,12 +34,16 @@ The archive contains `mod/external_dlls/MultipleSpiritAshes.dll` and `mod/extern
 
 NativeTweaks (r135 and later) already includes this mod (Vanilla Settings > Spirit Ashes). Use one or the other: if this DLL is loaded, the copy inside NativeTweaks stays off.
 
-### Mod Organizer 2 (the author's setup)
+### MO2 Revamped (recommended, the author's setup)
 
-- With the Elden Ring MO2 Support plugin (and its Archive Layout Installer), install the archive through MO2 and choose "Use standard MO2 layout" when asked. Enable the mod and launch the game from MO2.
-- The log is written to MO2's `overwrite\DLLs\MultipleSpiritAshes.log`.
+- Install the archive with [MO2 Revamped](https://www.nexusmods.com/site/mods/2612), choose "Use standard MO2 layout", enable the mod and press Run.
+- The log is written to `overwrite\DLLs\MultipleSpiritAshes.log`.
 
-### Mod Engine 3 (not tested)
+### Mod Organizer 2
+
+- Install the [Elden Ring MO2 Support Plugin](https://www.nexusmods.com/eldenring/mods/11154) first, then the archive with "Use standard MO2 layout". That plugin is only confirmed with Elden Ring 1.17.1; for 1.17.2 use MO2 Revamped.
+
+### Mod Engine 3 (should work)
 
 Extract the archive next to your `.me3` profile, for example into a `MultipleSpiritAshes` folder, and add it to the profile (paths are relative to the `.me3` file), keeping your other entries:
 
@@ -48,7 +52,7 @@ Extract the archive next to your `.me3` profile, for example into a `MultipleSpi
 path = "MultipleSpiritAshes/mod/external_dlls/MultipleSpiritAshes.dll"
 ```
 
-### Mod Engine 2 (not tested)
+### Mod Engine 2 (should work)
 
 Copy `MultipleSpiritAshes.dll` and `MultipleSpiritAshes.ini` into `<Mod Engine 2>\mod\DLLs\` and add the DLL to `external_dlls` in `config_eldenring.toml` (`[modengine]` section), keeping the DLLs you already load:
 
@@ -58,7 +62,7 @@ external_dlls = [
 ]
 ```
 
-### Elden Mod Loader (not tested)
+### Elden Mod Loader (not tested by the author)
 
 With Elden Mod Loader in `ELDEN RING\Game` (`dinput8.dll` and `mod_loader_config.ini`), copy `MultipleSpiritAshes.dll` and `MultipleSpiritAshes.ini` into `Game\mods\`. Set `load_delay` in `mod_loader_config.ini` to a low value (e.g. `0`): the HUD rows are prepared when the game first loads its HUD.
 
@@ -71,4 +75,4 @@ With Elden Mod Loader in `ELDEN RING\Game` (`dinput8.dll` and `mod_loader_config
 
 ## Credits
 
-Uses the fromsoftware-rs Elden Ring bindings by Vincent Swarte and contributors (with address tables for 1.17.2 and the Japanese 1.17.2 added for this release), pelite and Microsoft's windows-rs. Licenses in `THIRD-PARTY-NOTICES.txt`.
+Uses the fromsoftware-rs Elden Ring bindings by Vincent Swarte and contributors (with address tables added for 1.17.2 and the Japanese 1.17.2), pelite and Microsoft's windows-rs. Licenses in `THIRD-PARTY-NOTICES.txt`.
