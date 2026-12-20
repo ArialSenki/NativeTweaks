@@ -3925,8 +3925,9 @@ struct TriggerMapCache {
     source: (usize, usize),
     /// BuddyParam -> its first trigger effect.
     base: HashMap<i32, i32>,
-    /// Trigger effect -> BuddyParam.
-    buddy_of: HashMap<i32, i32>,
+    /// Trigger effect -> its BuddyParams: an Ash of several spirits has one
+    /// per body, all under the same effect.
+    buddies_of: BuddiesOf,
     /// Bumped whenever TRIGGER_IN_USE changes.
     in_use_changes: u64,
     /// in_use_changes when `result` was built (None: not built yet).
@@ -3936,16 +3937,32 @@ struct TriggerMapCache {
 
 static TRIGGER_MAP_CACHE: Mutex<Option<TriggerMapCache>> = Mutex::new(None);
 
-fn trigger_base_maps(manager: &SummonBuddyManager) -> (HashMap<i32, i32>, HashMap<i32, i32>) {
-    let mut base = HashMap::with_capacity(manager.trigger_speffect_to_buddy_map.len());
-    let mut buddy_of = HashMap::with_capacity(manager.trigger_speffect_to_buddy_map.len());
-    for (trigger_effect, buddy_param_id) in manager.trigger_speffect_to_buddy_map.iter() {
-        if *trigger_effect > 0 && *buddy_param_id > 0 {
-            base.entry(*buddy_param_id).or_insert(*trigger_effect);
-            buddy_of.insert(*trigger_effect, *buddy_param_id);
+/// Trigger effect -> every BuddyParam the game's map has for it.
+type BuddiesOf = HashMap<i32, Vec<i32>>;
+
+fn trigger_base_maps(manager: &SummonBuddyManager) -> (HashMap<i32, i32>, BuddiesOf) {
+    trigger_maps_from(
+        manager
+            .trigger_speffect_to_buddy_map
+            .iter()
+            .map(|(trigger_effect, buddy_param_id)| (*trigger_effect, *buddy_param_id)),
+    )
+}
+
+/// The two views of the game's (trigger effect, BuddyParam) rows.
+fn trigger_maps_from(rows: impl Iterator<Item = (i32, i32)>) -> (HashMap<i32, i32>, BuddiesOf) {
+    let mut base = HashMap::new();
+    let mut buddies_of = BuddiesOf::new();
+    for (trigger_effect, buddy_param_id) in rows {
+        if trigger_effect > 0 && buddy_param_id > 0 {
+            base.entry(buddy_param_id).or_insert(trigger_effect);
+            buddies_of
+                .entry(trigger_effect)
+                .or_default()
+                .push(buddy_param_id);
         }
     }
-    (base, buddy_of)
+    (base, buddies_of)
 }
 
 /// BuddyParam -> the trigger effect of the Ash summoned with it, at the
@@ -3959,11 +3976,11 @@ pub(crate) fn buddy_trigger_map(manager: &SummonBuddyManager) -> Arc<HashMap<i32
         return Arc::new(trigger_base_maps(manager).0);
     };
     if guard.as_ref().is_none_or(|cache| cache.source != source) {
-        let (base, buddy_of) = trigger_base_maps(manager);
+        let (base, buddies_of) = trigger_base_maps(manager);
         *guard = Some(TriggerMapCache {
             source,
             base,
-            buddy_of,
+            buddies_of,
             in_use_changes: 0,
             result_at: None,
             result: Arc::default(),
@@ -3977,35 +3994,63 @@ pub(crate) fn buddy_trigger_map(manager: &SummonBuddyManager) -> Arc<HashMap<i32
     };
     let active = i32::try_from(manager.active_summon_speffect_id).unwrap_or(0);
     for effect in [active, manager.request_summon_speffect_id] {
-        if let Some((buddy, _)) = upgrade_base(&cache.buddy_of, effect)
-            && in_use.insert(buddy, effect) != Some(effect)
-        {
+        if note_level_in_use(&cache.buddies_of, &mut in_use, effect) {
             cache.in_use_changes += 1;
         }
     }
     if cache.result_at != Some(cache.in_use_changes) {
-        let mut mapping = cache.base.clone();
-        for (buddy, effect) in in_use.iter() {
-            if upgrade_base(&cache.buddy_of, *effect).map(|(found, _)| found) == Some(*buddy) {
-                mapping.insert(*buddy, *effect);
-            }
-        }
-        cache.result = Arc::new(mapping);
+        cache.result = Arc::new(map_at_levels_in_use(
+            &cache.base,
+            &cache.buddies_of,
+            &in_use,
+        ));
         cache.result_at = Some(cache.in_use_changes);
     }
     Arc::clone(&cache.result)
 }
 
-/// The BuddyParam and +0 trigger effect of an Ash's trigger effect at any
+/// Remembers `effect` as the level in use of every body of its Ash. Noting it
+/// for one body only left the others at +0, so an upgraded Ash of several
+/// spirits counted as two Ashes. true when something changed.
+fn note_level_in_use(buddies_of: &BuddiesOf, in_use: &mut HashMap<i32, i32>, effect: i32) -> bool {
+    let Some((buddies, _)) = upgrade_base(buddies_of, effect) else {
+        return false;
+    };
+    let mut changed = false;
+    for buddy in buddies {
+        changed |= in_use.insert(*buddy, effect) != Some(effect);
+    }
+    changed
+}
+
+/// BuddyParam -> trigger effect: `base`, with the level in use of each body
+/// whose Ash that level still belongs to.
+fn map_at_levels_in_use(
+    base: &HashMap<i32, i32>,
+    buddies_of: &BuddiesOf,
+    in_use: &HashMap<i32, i32>,
+) -> HashMap<i32, i32> {
+    let mut mapping = base.clone();
+    for (buddy, effect) in in_use {
+        if upgrade_base(buddies_of, *effect).is_some_and(|(buddies, _)| buddies.contains(buddy)) {
+            mapping.insert(*buddy, *effect);
+        }
+    }
+    mapping
+}
+
+/// The BuddyParams and +0 trigger effect of an Ash's trigger effect at any
 /// upgrade level: the effect itself when the game's map has it, else the
 /// first one up to 10 below it that the map has (levels +1 to +10).
-fn upgrade_base(buddy_of: &HashMap<i32, i32>, effect: i32) -> Option<(i32, i32)> {
+fn upgrade_base(buddies_of: &BuddiesOf, effect: i32) -> Option<(&[i32], i32)> {
     if effect <= 0 {
         return None;
     }
     (0..=MAX_UPGRADE_LEVEL).find_map(|level| {
         let base = effect.checked_sub(level)?;
-        buddy_of.get(&base).map(|buddy| (*buddy, base))
+        buddies_of
+            .get(&base)
+            .map(|buddies| (buddies.as_slice(), base))
     })
 }
 
@@ -4183,13 +4228,92 @@ mod tests {
     fn upgraded_ashes_resolve_to_their_base_entry() {
         // The game's map holds only +0 trigger effects (Finlay 223000, Jellyfish
         // 200000); upgraded items use +1..+10 (223010 = Finlay +10).
-        let buddy_of = HashMap::from([(223000, 22300000), (200000, 20000000), (201000, 20100000)]);
-        assert_eq!(upgrade_base(&buddy_of, 223000), Some((22300000, 223000)));
-        assert_eq!(upgrade_base(&buddy_of, 223010), Some((22300000, 223000)));
-        assert_eq!(upgrade_base(&buddy_of, 200003), Some((20000000, 200000)));
-        assert_eq!(upgrade_base(&buddy_of, 200011), None);
-        assert_eq!(upgrade_base(&buddy_of, 201000), Some((20100000, 201000)));
-        assert_eq!(upgrade_base(&buddy_of, -1), None);
+        let (_, buddies_of) = trigger_maps_from(
+            [(223000, 22300000), (200000, 20000000), (201000, 20100000)].into_iter(),
+        );
+        let found = |effect| {
+            upgrade_base(&buddies_of, effect).map(|(buddies, base)| (buddies.to_vec(), base))
+        };
+        assert_eq!(found(223000), Some((vec![22300000], 223000)));
+        assert_eq!(found(223010), Some((vec![22300000], 223000)));
+        assert_eq!(found(200003), Some((vec![20000000], 200000)));
+        assert_eq!(found(200011), None);
+        assert_eq!(found(201000), Some((vec![20100000], 201000)));
+        assert_eq!(found(-1), None);
+    }
+
+    /// The effects of the Ashes these living bodies belong to, as
+    /// collect_effects gathers them from the game's groups.
+    fn ashes_of(bodies: &[i32], mapping: &HashMap<i32, i32>) -> HashSet<i32> {
+        bodies
+            .iter()
+            .filter_map(|body| mapping.get(body).copied())
+            .collect()
+    }
+
+    #[test]
+    fn an_upgraded_ash_of_several_spirits_counts_once() {
+        // Two bodies under one +0 effect (Nightmaiden and Swordstress).
+        let rows = [(300000, 30000000), (300000, 30000001)];
+        let (base, buddies_of) = trigger_maps_from(rows.into_iter());
+        let bodies = [30000000, 30000001];
+        let mut in_use = HashMap::new();
+
+        assert!(note_level_in_use(&buddies_of, &mut in_use, 300007));
+        let mapping = map_at_levels_in_use(&base, &buddies_of, &in_use);
+        assert_eq!(mapping.get(&30000000), Some(&300007));
+        assert_eq!(mapping.get(&30000001), Some(&300007));
+        assert_eq!(ashes_of(&bodies, &mapping), effects(&[300007]));
+        // The same level again changes nothing; the next level moves both.
+        assert!(!note_level_in_use(&buddies_of, &mut in_use, 300007));
+        assert!(note_level_in_use(&buddies_of, &mut in_use, 300008));
+        let mapping = map_at_levels_in_use(&base, &buddies_of, &in_use);
+        assert_eq!(ashes_of(&bodies, &mapping), effects(&[300008]));
+    }
+
+    #[test]
+    fn an_ash_of_several_spirits_at_plus_zero_is_unchanged() {
+        let rows = [(300000, 30000000), (300000, 30000001)];
+        let (base, buddies_of) = trigger_maps_from(rows.into_iter());
+        let mut in_use = HashMap::new();
+
+        note_level_in_use(&buddies_of, &mut in_use, 300000);
+        let mapping = map_at_levels_in_use(&base, &buddies_of, &in_use);
+        assert_eq!(mapping, base);
+        assert_eq!(
+            ashes_of(&[30000000, 30000001], &mapping),
+            effects(&[300000])
+        );
+        // No Ash active or requested.
+        assert!(!note_level_in_use(&buddies_of, &mut in_use, 0));
+        assert!(!note_level_in_use(&buddies_of, &mut in_use, -1));
+    }
+
+    #[test]
+    fn two_different_upgraded_ashes_still_count_as_two() {
+        let rows = [
+            (300000, 30000000),
+            (300000, 30000001),
+            (301000, 30100000),
+            (301000, 30100001),
+        ];
+        let (base, buddies_of) = trigger_maps_from(rows.into_iter());
+        let bodies = [30000000, 30000001, 30100000, 30100001];
+        let mut in_use = HashMap::new();
+
+        note_level_in_use(&buddies_of, &mut in_use, 300005);
+        note_level_in_use(&buddies_of, &mut in_use, 301002);
+        let mapping = map_at_levels_in_use(&base, &buddies_of, &in_use);
+        assert_eq!(ashes_of(&bodies, &mapping), effects(&[300005, 301002]));
+    }
+
+    #[test]
+    fn a_remembered_level_of_another_ash_is_ignored() {
+        // After a params change an old level may no longer belong to a body.
+        let (base, buddies_of) =
+            trigger_maps_from([(300000, 30000000), (301000, 30100000)].into_iter());
+        let in_use = HashMap::from([(30000000, 301003), (30100000, 999999)]);
+        assert_eq!(map_at_levels_in_use(&base, &buddies_of, &in_use), base);
     }
 
     #[test]
