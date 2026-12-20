@@ -1,0 +1,30 @@
+; NativeTweaks external template (example)
+; Rename to the exact file name of the mod's INI (e.g. "MyMod.ini") and keep it
+; in DLLs\NativeTweaks\templates. Only [NativeTweaks] and [NativeTweaks.*]
+; sections are read; templates inside the mod's own INI take priority.
+; Same fields as docs\INI_TEMPLATE_FOR_MODDERS.md.
+
+[NativeTweaks]
+Name = My Mod
+Name.es = Mi mod
+Description = Settings for My Mod.
+Description.es = Ajustes de Mi mod.
+
+; Template for key "Enabled" in section [General] of MyMod.ini
+[NativeTweaks.General.Enabled]
+Type = toggle
+Label = Enabled
+Label.es = Activado
+Description = Turns the mod on or off.
+Description.es = Activa o desactiva el mod.
+
+; Template for key "Speed" in section [General]
+[NativeTweaks.General.Speed]
+Type = slider
+Min = 0.5
+Max = 3
+Step = 0.1
+Label = Speed
+Label.es = Velocidad
+Category = Gameplay
+Category.es = Jugabilidad

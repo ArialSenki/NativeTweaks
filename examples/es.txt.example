@@ -1,0 +1,12 @@
+; NativeTweaks translation file (example)
+; Rename to es.txt (or en.txt, zh.txt, zht.txt) to use it. Save as UTF-8.
+; Each line: <exact English text> = <translation>
+; The key is the text the menu shows in English. Use \n for a line break.
+; Lines starting with ; or # are comments. Restart the game after editing.
+;
+; Archivo de traducción (ejemplo). Renómbralo a es.txt para usarlo.
+; Cada línea: <texto exacto en inglés> = <traducción>
+
+Export settings = Exportar configuración
+Import settings = Importar configuración
+Sunny = Soleado
