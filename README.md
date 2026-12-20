@@ -30,18 +30,14 @@ To uninstall, disable the mod or remove the files you added. Keep a shared UI li
 
 ## Layout
 
-| Path | What it is |
-|---|---|
-| `src/native_tweaks.cpp` | Start-up, connection to ERNativeUI, mod discovery, INI pages, templates, profiles, language, logging. |
-| `src/vanilla_settings.cpp` | Vanilla Settings: options, texts (en/es/zh; zht converted at run time), game hooks and param patches, item shop. |
-| `src/hotkeys.cpp` | `[Hotkeys]` in `NativeTweaks.ini`: keys that set options or load profiles. |
-| `src/game_memory.cpp` | Guarded reads, AOB scans, game statics, param tables. |
-| `src/spirit_ashes.cpp` | C++ side of the Rust staticlib below. |
-| `msa/` | Multiple Spirit Ashes (Rust, staticlib): several spirit ashes at once, area follow and free fighting, compact HUD rows, game menus (mirror, level up, rebirth, shop), flask state. `msa/standalone` builds the same code as `MultipleSpiritAshes.dll`. |
-| `third_party/ERNativeUI/include` | ERNativeUI public headers (MIT). |
-| `include/`, `sdk/`, `examples/` | Headers and samples for mod authors. |
-| `docs/` | API and template guides; `docs/historico/` keeps early research notes. |
-| `tools/audit/` | Off-line audit target (stubs for the Rust side). |
+- [`src/native_tweaks.cpp`](src/native_tweaks.cpp) starts NativeTweaks, connects to ERNativeUI and handles mod discovery, INI pages, templates, profiles, language and logging.
+- [`src/vanilla_settings.cpp`](src/vanilla_settings.cpp) contains the game settings, hooks, parameter changes, item shop and text in English, Spanish and Simplified Chinese. Traditional Chinese is converted at runtime.
+- [`src/hotkeys.cpp`](src/hotkeys.cpp) reads the `[Hotkeys]` section of `NativeTweaks.ini`. Keys can change settings or load profiles.
+- [`src/game_memory.cpp`](src/game_memory.cpp) handles guarded reads, AOB scans, game statics and parameter tables.
+- [`src/spirit_ashes.cpp`](src/spirit_ashes.cpp) connects C++ to the Rust library in `msa/`. It handles multiple spirits, following across areas, free fighting, compact HUD rows, the mirror, levelling, rebirth, the shop and flask state. `msa/standalone` builds the same code as `MultipleSpiritAshes.dll`.
+- [ERNativeUI headers](third_party/ERNativeUI/include) are included under the MIT license. Mod authors can use the [headers](include), [SDK](sdk) and [examples](examples).
+- [Documentation](docs) covers the API and templates. The [archive](docs/historico) keeps the early research notes.
+- [`tools/audit/`](tools/audit) contains the offline audit tool with stubs for the Rust library.
 
 ## For mod authors
 
