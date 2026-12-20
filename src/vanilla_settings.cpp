@@ -1,0 +1,4046 @@
+// Vanilla Settings: runtime toggles for Elden Ring's own behaviour.
+//
+// Patch sites and replacement bytes follow techiew's EldenRingMods (MIT,
+// https://github.com/techiew/EldenRingMods), which credits uberhalit's
+// EldenRingFpsUnlockAndMore for the frame-rate sites. Every site was
+// re-verified against eldenring.exe 2.7.1.0 (one unique match, expected bytes
+// present). A site that is missing or ambiguous in another build is disabled
+// instead of being patched.
+//
+// Live toggling writes code that other threads may be executing, so writes
+// are atomic per 16-byte block (cmpxchg16b). A patch that straddles a block
+// boundary is written in three steps behind a short jump over the region.
+
+#include "vanilla_settings.hpp"
+
+#include "game_memory.hpp"
+#include "hotkeys.hpp"
+#include "live_text.hpp"
+#include "perf_log.hpp"
+#include "traditional_chinese.hpp"
+
+#include <Windows.h>
+#include <intrin.h>
+
+#pragma comment(lib, "synchronization.lib")  // WaitOnAddress
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace vanilla {
+namespace {
+
+LogFn g_log{};
+std::wstring g_config_path{};
+const erui::Registration* g_registration{};
+SRWLOCK g_patch_lock = SRWLOCK_INIT;
+HANDLE g_save_event{};
+
+void log(const wchar_t* message) noexcept {
+    if (g_log) g_log(message);
+}
+
+// Bumped by every option change. Workers whose option is off sleep on it
+// instead of polling, and wake at once when the player turns one on.
+volatile LONG g_option_generation{};
+constexpr DWORD kIdleWaitMs = 500;
+
+void wake_workers() noexcept {
+    InterlockedIncrement(&g_option_generation);
+    WakeByAddressAll(const_cast<LONG*>(&g_option_generation));
+}
+
+void idle_wait() noexcept {
+    LONG seen = g_option_generation;
+    WaitOnAddress(&g_option_generation, &seen, sizeof(seen), kIdleWaitMs);
+}
+
+// ---------------------------------------------------------------------------
+// Pattern scanning
+
+std::vector<int> parse_pattern(const char* text) {
+    std::vector<int> bytes;
+    for (const char* p = text; *p;) {
+        while (*p == ' ') ++p;
+        if (!*p) break;
+        if (*p == '?') {
+            bytes.push_back(-1);
+            while (*p == '?') ++p;
+        } else {
+            bytes.push_back(static_cast<int>(std::strtoul(p, nullptr, 16)));
+            while (*p && *p != ' ') ++p;
+        }
+    }
+    return bytes;
+}
+
+bool matches(const std::uint8_t* at, const std::vector<int>& pattern) noexcept {
+    for (std::size_t i = 0; i < pattern.size(); ++i)
+        if (pattern[i] >= 0 && at[i] != pattern[i]) return false;
+    return true;
+}
+
+// Returns the single match in the game's executable sections, or nullptr when
+// the pattern is absent or ambiguous.
+std::uint8_t* find_unique(const std::vector<int>& pattern) noexcept {
+    auto* base = reinterpret_cast<std::uint8_t*>(game::image());
+    if (!base || pattern.empty() || pattern[0] < 0) return nullptr;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    const auto* section = IMAGE_FIRST_SECTION(nt);
+    std::uint8_t* found{};
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
+        if (!(section->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        std::uint8_t* begin = base + section->VirtualAddress;
+        const std::size_t size = section->Misc.VirtualSize;
+        if (size < pattern.size()) continue;
+        std::uint8_t* const end = begin + size - pattern.size();
+        const auto first = static_cast<std::uint8_t>(pattern[0]);
+        for (std::uint8_t* p = begin; p <= end; ++p) {
+            p = static_cast<std::uint8_t*>(std::memchr(p, first, static_cast<std::size_t>(end - p) + 1));
+            if (!p) break;
+            if (!matches(p, pattern)) continue;
+            if (found) return nullptr;
+            found = p;
+        }
+    }
+    return found;
+}
+
+// ---------------------------------------------------------------------------
+// Atomic code writes
+
+bool cas_block(std::uint8_t* address, const std::uint8_t* bytes, std::size_t count) noexcept {
+    const auto block_address = reinterpret_cast<std::uintptr_t>(address) & ~std::uintptr_t{15};
+    const std::size_t offset = reinterpret_cast<std::uintptr_t>(address) - block_address;
+    if (offset + count > 16) return false;
+    auto* block = reinterpret_cast<volatile __int64*>(block_address);
+    alignas(16) __int64 expected[2]{block[0], block[1]};
+    for (;;) {
+        alignas(16) __int64 desired[2]{expected[0], expected[1]};
+        std::memcpy(reinterpret_cast<std::uint8_t*>(desired) + offset, bytes, count);
+        if (_InterlockedCompareExchange128(block, desired[1], desired[0], expected)) return true;
+    }
+}
+
+bool write_code(std::uint8_t* address, const std::uint8_t* bytes, std::size_t count) noexcept {
+    if (!address || !count) return false;
+    DWORD old_protect{};
+    if (!VirtualProtect(address, count, PAGE_EXECUTE_READWRITE, &old_protect)) return false;
+
+    bool ok{};
+    const std::size_t offset = reinterpret_cast<std::uintptr_t>(address) & 15;
+    if (offset + count <= 16) {
+        ok = cas_block(address, bytes, count);
+    } else if (count >= 3 && count <= 129 && offset <= 14) {
+        // Divert execution past the region, rewrite its tail, then publish
+        // the new first two bytes in one atomic store.
+        const std::uint8_t skip[2]{0xEB, static_cast<std::uint8_t>(count - 2)};
+        ok = cas_block(address, skip, 2);
+        if (ok) {
+            FlushInstructionCache(GetCurrentProcess(), address, count);
+            std::memcpy(address + 2, bytes + 2, count - 2);
+            FlushInstructionCache(GetCurrentProcess(), address, count);
+            ok = cas_block(address, bytes, 2);
+        }
+    }
+
+    DWORD ignored{};
+    VirtualProtect(address, count, old_protect, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), address, count);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Patch sites
+
+struct Site {
+    const wchar_t* name;
+    const char* aob;
+    std::ptrdiff_t offset;
+    const char* expected;
+    std::vector<std::uint8_t> replacement;
+    std::uint8_t* address{};
+    std::vector<std::uint8_t> original{};
+    bool ready{};
+};
+
+Site g_camera_rotate{L"camera auto-rotate",
+    "0f 29 ? ? ? ? ? ? 0f 28 ? ? 8b ? e8 ? ? ? ? ? 0f b6 ? ? ? ? 0f 28 ? ? 8b ? e8 ? ? ? ? ? 8b ? ? 0f 28 ? ? 8b ? e8 ? ? ? ? ? 8d ? ? ? 8b ? ? 8d",
+    0, "0f 29 ? ? ? ? ?", {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90}};
+Site g_camera_reset{L"camera reset",
+    "80 ? ? ? ? ? 00 74 ? ? 8b ? e8 ? ? ? ? eb ? 0f 28 ? ? ? ? ? ? 8d",
+    7, "74", {0xEB}};
+Site g_vignette{L"vignette",
+    "f3 0f 10 ? 50 f3 0f 59 ? ? ? ? ? e8 ? ? ? ? f3 ? 0f 5c ? f3 ? 0f 59 ? ? 8d ? ? a0 00 00 00",
+    0x17, "f3 ? 0f 59 ?", {0xF3, 0x0F, 0x5C, 0xC0, 0x90}};
+Site g_chromatic{L"chromatic aberration",
+    "0f 11 ? 60 ? 8d ? 80 00 00 00 0f 10 ? a0 00 00 00 0f 11 ? f0 ? 8d ? b0 00 00 00 0f 10 ? 0f 11 ? 0f 10 ? 10",
+    0x2F, "0f 11 ? ?", {0x66, 0x0F, 0xEF, 0xC9}};
+Site g_animation{L"animation distance",
+    "c7 ? ? ? 01 00 00 00 f3 ? 0f 10 ? ? ? f3 ? 0f 10 ? ? ? f3 0f 59 ? ? ? ? ? ? 0f 28 ? f3 ? 0f 5c ? ? 58",
+    0x48, "f3 ? 0f 5e ? ? ?", {0x0F, 0x57, 0xC9, 0x90, 0x90, 0x90, 0x90}};
+Site g_rune_loss{L"rune loss",
+    "b0 01 ? 8b ? e8 ? ? ? ? ? 8b ? ? ? 32 c0 ? 83 ? 28 c3",
+    5, "e8", {0x90, 0x90, 0x90, 0x90, 0x90}};
+Site g_pause{L"pause",
+    "0f 84 ? ? ? ? c6 ? ? ? ? ? 00 ? 8d ? ? ? ? ? ? 89 ? ? 89 ? ? ? 8b ? ? ? ? ? ? 85 ? 75",
+    1, "84", {0x85}};
+Site g_frametime{L"frame time",
+    "c7 ? ? 89 88 88 3c eb ? 89 ? 18 eb ? 89 ? 18 c7",
+    3, "89 88 88 3c", {0x89, 0x88, 0x88, 0x3C}};
+Site g_fullscreen_cap{L"fullscreen 60 FPS cap",
+    "c7 ? ef 3c 00 00 00 c7 ? f3 01 00 00 00",
+    0, "c7 ? ef 3c 00 00 00", {0xC7, 0x45, 0xEF, 0x00, 0x00, 0x00, 0x00}};
+Site g_ultrawide{L"ultrawide",
+    "48 c7 45 b8 fe ff ff ff 48 89 58 10 48 89 70 18 48 89 78 20 0f 29 70 c8 48 8b",
+    0x94, "74", {0xEB}};
+
+Site* const kSites[]{&g_camera_rotate, &g_camera_reset, &g_vignette, &g_chromatic,
+    &g_animation, &g_rune_loss, &g_pause, &g_frametime, &g_fullscreen_cap, &g_ultrawide};
+
+void resolve(Site& site) noexcept {
+    try {
+        std::uint8_t* hit = find_unique(parse_pattern(site.aob));
+        wchar_t message[160]{};
+        if (!hit) {
+            swprintf_s(message, L"Vanilla site '%ls' not found (or ambiguous); option disabled.", site.name);
+            log(message);
+            return;
+        }
+        std::uint8_t* address = hit + site.offset;
+        if (!matches(address, parse_pattern(site.expected))) {
+            swprintf_s(message, L"Vanilla site '%ls' has unexpected bytes; option disabled.", site.name);
+            log(message);
+            return;
+        }
+        site.address = address;
+        site.original.assign(address, address + site.replacement.size());
+        site.ready = true;
+        swprintf_s(message, L"Vanilla site '%ls' found at eldenring.exe+0x%llX.", site.name,
+            static_cast<unsigned long long>(address - reinterpret_cast<std::uint8_t*>(game::image())));
+        log(message);
+    } catch (...) {
+        site.ready = false;
+    }
+}
+
+bool set_bytes(Site& site, const std::vector<std::uint8_t>& bytes) noexcept {
+    if (!site.ready || bytes.size() != site.original.size()) return false;
+    if (std::memcmp(site.address, bytes.data(), bytes.size()) == 0) return true;
+    return write_code(site.address, bytes.data(), bytes.size());
+}
+
+bool set_site(Site& site, bool patched) noexcept {
+    return set_bytes(site, patched ? site.replacement : site.original);
+}
+
+// ---------------------------------------------------------------------------
+// Field-of-view hook. The game computes the vertical FOV in degrees, then
+// converts it to radians; the trampoline scales the computed value so the
+// game's own zoom transitions (aiming, mounts, cutscenes) stay intact.
+
+struct FovData {
+    volatile std::uint32_t enabled;
+    volatile float factor;
+};
+
+FovData* g_fov{};
+std::uint8_t* g_fov_site{};
+
+constexpr std::uint8_t kFovExpected[]{0x48, 0x8D, 0x4C, 0x24, 0x20, 0x44, 0x0F, 0x28, 0xC8, 0xE8};
+
+// Only locates the site. The code is left untouched until the option is
+// first enabled, so other mods that patch the same FOV code (for example
+// Solid Uncapper) still find the original bytes.
+void resolve_fov_site() noexcept {
+    const auto pattern = parse_pattern(
+        "8d ? ? ? ? 0f 28 ? e8 ? ? ? ? 80 ? ? ? ? ? ? ? 0f 28 ? f3 ? 0f 10 ? ? ? ? ? ? 0f 57 ? f3 ? 0f 59");
+    std::uint8_t* hit = find_unique(pattern);
+    if (!hit) {
+        log(L"Vanilla site 'field of view' not found (or ambiguous); option disabled.");
+        return;
+    }
+    std::uint8_t* site = hit - 1;
+    if (std::memcmp(site, kFovExpected, sizeof(kFovExpected)) != 0) {
+        log(L"Vanilla site 'field of view' has unexpected bytes; option disabled.");
+        return;
+    }
+    g_fov_site = site;
+}
+
+void install_fov_hook() noexcept {
+    if (g_fov || !g_fov_site) return;
+    std::uint8_t* site = g_fov_site;
+    if (std::memcmp(site, kFovExpected, sizeof(kFovExpected)) != 0) {
+        g_fov_site = nullptr;
+        log(L"Field-of-view code was changed by another mod; NativeTweaks FOV disabled.");
+        return;
+    }
+    std::int32_t relative{};
+    std::memcpy(&relative, site + 10, sizeof(relative));
+    const std::uint64_t target = reinterpret_cast<std::uint64_t>(site + 14) + relative;
+    const std::uint64_t resume = reinterpret_cast<std::uint64_t>(site + 14);
+
+    auto* code = static_cast<std::uint8_t*>(VirtualAlloc(
+        nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!code) return;
+    g_fov = reinterpret_cast<FovData*>(code + 64);
+    g_fov->enabled = 0;
+    g_fov->factor = 1.0f;
+
+    std::uint8_t* p = code;
+    const auto put = [&](std::initializer_list<std::uint8_t> bytes) {
+        for (auto b : bytes) *p++ = b;
+    };
+    const auto put_u64 = [&](std::uint64_t v) { std::memcpy(p, &v, 8); p += 8; };
+    const auto put_rel = [&](const volatile void* data, std::size_t instruction_tail) {
+        const auto next = reinterpret_cast<std::intptr_t>(p) + 4 + instruction_tail;
+        const auto disp = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(data) - next);
+        std::memcpy(p, &disp, 4);
+        p += 4;
+    };
+    put({0x48, 0x8D, 0x4C, 0x24, 0x20});              // lea rcx,[rsp+20h]  (original)
+    put({0x44, 0x0F, 0x28, 0xC8});                    // movaps xmm9,xmm0   (original)
+    put({0xFF, 0x15, 0x02, 0x00, 0x00, 0x00});        // call [rip+2]
+    put({0xEB, 0x08});                                // jmp over target
+    put_u64(target);
+    put({0x80, 0x3D}); put_rel(&g_fov->enabled, 1); put({0x00});  // cmp byte [enabled],0
+    put({0x74, 0x08});                                // je resume
+    put({0xF3, 0x0F, 0x59, 0x05}); put_rel(&g_fov->factor, 0);    // mulss xmm0,[factor]
+    put({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});        // jmp [rip+0]
+    put_u64(resume);
+    FlushInstructionCache(GetCurrentProcess(), code, 64);
+
+    std::uint8_t jump[14]{0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
+    const auto trampoline = reinterpret_cast<std::uint64_t>(code);
+    std::memcpy(jump + 6, &trampoline, 8);
+    if (!write_code(site, jump, sizeof(jump))) {
+        g_fov = nullptr;
+        log(L"Vanilla field-of-view hook could not be written; option disabled.");
+        return;
+    }
+    log(L"Vanilla field-of-view hook installed.");
+}
+
+// Fall damage hook. eldenring.exe+0x44E700 (2.7.1.0) applies landing damage
+// (max HP x ratio, or all HP for a lethal fall) to the character owning the
+// fall module in rcx. Found with the r61 HP write trace. The trampoline
+// returns early for the player's and Torrent's fall modules only (each 0 when
+// its option is off), so enemies still take it.
+// r85: a mounted landing calls it for the player's module and then for
+// Torrent's (r84 log), so with Torrent protection on, the call that comes
+// right after the player's is blocked as well.
+struct FallData {
+    volatile std::uint32_t player_on;
+    volatile std::uint32_t torrent_on;
+    volatile std::uint32_t blocked;
+    volatile std::uint32_t pad;
+    volatile std::uint64_t player_fall_module;
+    volatile std::uint64_t last_caller;  // rcx of the last two calls
+    volatile std::uint64_t prev_caller;
+};
+
+FallData* g_fall{};
+
+void install_fall_hook() noexcept {
+    std::uint8_t* site = find_unique(parse_pattern(
+        "48 8b c4 55 53 56 57 41 54 41 56 41 57 48 8d 68 b1 48 81 ec c0 00 00 00 48 c7 45 b7 fe ff ff ff "
+        "0f 29 70 b8 0f 29 78 a8 44 0f 29 40 98 44 0f 29 48 88 48 8b 05 ? ? ? ? 48 33 c4 48 89 45 cf "
+        "41 0f b6 f9 44 0f 28 ca 44 0f 28 c1"));
+    if (!site) {
+        log(L"Vanilla site 'fall damage' not found (or ambiguous); hook disabled.");
+        return;
+    }
+    constexpr std::size_t kStolen = 17;  // mov rax,rsp .. lea rbp,[rax-4Fh]
+    auto* code = static_cast<std::uint8_t*>(VirtualAlloc(
+        nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!code) return;
+    g_fall = reinterpret_cast<FallData*>(code + 128);
+    g_fall->player_on = 0;
+    g_fall->torrent_on = 0;
+    g_fall->blocked = 0;
+    g_fall->player_fall_module = 0;
+    g_fall->last_caller = 0;
+    g_fall->prev_caller = 0;
+
+    std::uint8_t* p = code;
+    const auto put = [&](std::initializer_list<std::uint8_t> bytes) {
+        for (auto b : bytes) *p++ = b;
+    };
+    const auto put_rel = [&](const volatile void* data, std::size_t instruction_tail) {
+        const auto next = reinterpret_cast<std::intptr_t>(p) + 4 + instruction_tail;
+        const auto disp = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(data) - next);
+        std::memcpy(p, &disp, 4);
+        p += 4;
+    };
+    put({0x48, 0x8B, 0x05}); put_rel(&g_fall->last_caller, 0);             // mov rax,[last]
+    put({0x48, 0x89, 0x05}); put_rel(&g_fall->prev_caller, 0);             // mov [prev],rax
+    put({0x48, 0x89, 0x0D}); put_rel(&g_fall->last_caller, 0);             // mov [last],rcx
+    put({0x48, 0x3B, 0x0D}); put_rel(&g_fall->player_fall_module, 0);      // cmp rcx,[player]
+    put({0x75, 0x0B});                                                      // jne not_player
+    put({0x83, 0x3D}); put_rel(&g_fall->player_on, 1); put({0x00});         // cmp dword [player_on],0
+    put({0x75, 0x14});                                                      // jne block
+    put({0xEB, 0x1A});                                                      // jmp original
+    put({0x83, 0x3D}); put_rel(&g_fall->torrent_on, 1); put({0x00});        // not_player: cmp [torrent_on],0
+    put({0x74, 0x11});                                                      // je original
+    put({0x48, 0x3B, 0x05}); put_rel(&g_fall->player_fall_module, 0);      // cmp rax,[player] (previous call)
+    put({0x75, 0x08});                                                      // jne original
+    put({0xF0, 0xFF, 0x05}); put_rel(&g_fall->blocked, 0);                 // lock inc [blocked]
+    put({0xC3});                                                            // ret
+    std::memcpy(p, site, kStolen); p += kStolen;                            // original prologue
+    put({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});                              // jmp [rip+0]
+    const std::uint64_t resume = reinterpret_cast<std::uint64_t>(site + kStolen);
+    std::memcpy(p, &resume, 8);
+    FlushInstructionCache(GetCurrentProcess(), code, 128);
+
+    std::uint8_t jump[kStolen]{0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x90, 0x90, 0x90};
+    const auto trampoline = reinterpret_cast<std::uint64_t>(code);
+    std::memcpy(jump + 6, &trampoline, 8);
+    if (!write_code(site, jump, sizeof(jump))) {
+        g_fall = nullptr;
+        log(L"Vanilla fall damage hook could not be written; hook disabled.");
+        return;
+    }
+    wchar_t message[128]{};
+    swprintf_s(message, L"Vanilla fall damage hook installed at eldenring.exe+0x%llX.",
+        static_cast<unsigned long long>(site - reinterpret_cast<std::uint8_t*>(game::image())));
+    log(message);
+}
+
+Site g_intro{L"intro logos",
+    "c6 ? ? ? ? ? 01 ? 03 00 00 00 ? 8b ? e8 ? ? ? ? e9 ? ? ? ? ? 8d",
+    -60, "74", {0x90, 0x90}};
+
+// ---------------------------------------------------------------------------
+// Options
+
+enum Id : std::size_t {
+    // Camera
+    fov_enabled, fov_percent, camera_rotate_off, camera_reset_off, camera_distance,
+    // Image
+    vignette_off, chromatic_off, animation_distance, aa_off, motion_blur_off, dof_off,
+    // Player
+    god_mode, no_death, infinite_stamina, infinite_fp, infinite_items, infinite_arrows,
+    hp_regen, fp_regen, stamina_regen, equip_weight, player_poise, player_poise_lock,
+    no_fall_damage, status_immunity,
+    // Combat
+    damage_dealt, damage_taken, posture_dealt, posture_taken, stamina_cost, spell_fp_cost,
+    status_buildup, one_hit_kill, buff_weapon, buff_self, buff_enemy,
+    // Speed
+    speed_global, speed_attack, speed_spell, speed_roll, speed_move, speed_jump,
+    // Enemies and Torrent
+    enemy_hp, enemy_poise, enemy_poise_lock, enemy_speed, enemies_no_attack, enemies_no_move, enemies_no_ai,
+    torrent_no_death, torrent_speed,
+    // Gameplay
+    rune_loss_off, runes_gained, loot_drop, ash_cost, upgrade_cost, pause_key, set_time, time_hour, freeze_time,
+    set_weather, weather_type, all_graces, reveal_map, fast_travel_anywhere,
+    // Spirit ashes
+    ash_no_rest, ash_anywhere,
+    // Performance & display
+    fps_unlock, fps_limit, ultrawide, refresh_rate,
+    // System
+    skip_intro,
+    // Weapon effects
+    weapon_bleed, weapon_poison, weapon_rot, weapon_frost, weapon_sleep,
+    dmg_physical, dmg_magic, dmg_fire, dmg_lightning, dmg_holy, weapon_scaling, weapon_weight,
+    // Defence
+    taken_physical, taken_magic, taken_fire, taken_lightning, taken_holy,
+    // Status effects
+    buildup_bleed, buildup_poison, buildup_rot, buildup_frost, buildup_sleep, buildup_madness, buildup_blight,
+    // More weapon and buff options
+    buff_weapon_forever, buff_self_forever, perfect_guard,
+    // Hits & knockback
+    knockback_dealt, knockback_taken,
+    // Weapon effects (variants)
+    weapon_effects_enemies,
+    // Enemies (more)
+    enemies_no_immunity,
+    // Player (more)
+    flask_hp, flask_fp,
+    // Resources (more)
+    spell_stamina_cost, spell_one_slot, spell_no_requirements, skill_fp_cost, carry_max,
+    // Player speed (more)
+    speed_item,
+    // Shops, crafting and requirements
+    shop_price, craft_free, weapon_requirements, upgrade_free,
+    // Looks
+    hide_helmet,
+    count
+};
+
+enum class Kind : std::uint8_t { toggle, slider };
+
+// Sliders are ERUI API 1.2 numeric sliders: signed, wider than a byte, and
+// shown with a unit suffix. Each range must stay within 256 positions.
+struct Option {
+    const wchar_t* key;
+    Kind kind;
+    std::int16_t fallback;
+    std::int16_t minimum;
+    std::int16_t maximum;
+    std::int16_t step;
+    std::int16_t value;
+    const wchar_t* suffix;
+    erui::RowHandle row;
+};
+
+constexpr Option toggle(const wchar_t* key) { return {key, Kind::toggle, 0, 0, 1, 1, 0, L"", ERUI_INVALID_ROW}; }
+constexpr Option slider(const wchar_t* key, std::int16_t fallback, std::int16_t minimum,
+    std::int16_t maximum, std::int16_t step, const wchar_t* suffix = L"%") {
+    return {key, Kind::slider, fallback, minimum, maximum, step, fallback, suffix, ERUI_INVALID_ROW};
+}
+
+Option g_options[count]{
+    toggle(L"FovEnabled"), slider(L"FovPercent", 100, 25, 1300, 5),
+    toggle(L"DisableCameraAutoRotate"), toggle(L"DisableCameraReset"),
+    slider(L"CameraDistancePercent", 100, 25, 1300, 5),
+    toggle(L"RemoveVignette"), toggle(L"RemoveChromaticAberration"), toggle(L"FullAnimationDistance"),
+    toggle(L"DisableAntiAliasing"), toggle(L"DisableMotionBlur"), toggle(L"DisableDepthOfField"),
+    toggle(L"GodMode"), toggle(L"NoDeath"), toggle(L"InfiniteStamina"), toggle(L"InfiniteFp"),
+    toggle(L"InfiniteItems"), toggle(L"InfiniteArrows"),
+    // Negative regeneration drains instead (health never below 1).
+    slider(L"HpRegenPercent", 0, -127, 128, 1, L"%/s"), slider(L"FpRegenPercent", 0, -127, 128, 1, L"%/s"),
+    slider(L"StaminaRegenPercent", 0, -635, 640, 5, L"%/s"), slider(L"EquipWeightPercent", 100, 0, 1275, 5),
+    // Sliders with a scale selector use all 256 positions in steps of 5.
+    slider(L"PlayerPoisePercent", 100, 0, 1275, 5), toggle(L"PlayerInfinitePoise"),
+    toggle(L"NoFallDamage"), toggle(L"StatusImmunity"),
+    slider(L"DamageDealtPercent", 100, 10, 1285, 5), slider(L"DamageTakenPercent", 100, 0, 1275, 5),
+    slider(L"PostureDamageDealtPercent", 100, 0, 1275, 5), slider(L"PostureDamageTakenPercent", 100, 0, 1275, 5),
+    slider(L"StaminaCostPercent", 100, 0, 1275, 5), slider(L"SpellFpCostPercent", 100, 0, 1275, 5),
+    slider(L"StatusBuildupPercent", 100, 0, 1275, 5), toggle(L"OneHitKill"),
+    slider(L"BuffDurationWeaponPercent", 100, 25, 1300, 5), slider(L"BuffDurationSelfPercent", 100, 25, 1300, 5),
+    slider(L"BuffDurationEnemyPercent", 100, 25, 1300, 5),
+    slider(L"SpeedGlobalPercent", 100, 25, 1300, 5), slider(L"SpeedAttackPercent", 100, 25, 1300, 5),
+    slider(L"SpeedSpellPercent", 100, 25, 1300, 5), slider(L"SpeedRollPercent", 100, 25, 1300, 5),
+    slider(L"SpeedMovePercent", 100, 25, 1300, 5), slider(L"SpeedJumpPercent", 100, 25, 1300, 5),
+    slider(L"EnemyHpPercent", 100, 10, 1285, 5), slider(L"EnemyPoisePercent", 100, 0, 1275, 5),
+    toggle(L"EnemyInfinitePoise"), slider(L"EnemySpeedPercent", 100, 25, 1300, 5),
+    toggle(L"EnemiesNoAttack"),
+    toggle(L"EnemiesNoMove"), toggle(L"EnemiesNoAi"), toggle(L"TorrentNoDeath"),
+    slider(L"TorrentSpeedPercent", 100, 25, 1300, 5),
+    toggle(L"DisableRuneLoss"), slider(L"RunesGainedPercent", 100, 0, 1275, 5),
+    slider(L"LootDropPercent", 100, 0, 1275, 5),
+    slider(L"SpiritAshCostPercent", 100, 0, 1275, 5), slider(L"UpgradeCostPercent", 100, 0, 1275, 5),
+    toggle(L"PauseKey"),
+    toggle(L"SetTimeOfDay"), slider(L"TimeOfDayHour", 12, 0, 23, 1, L":00"), toggle(L"FreezeTime"),
+    toggle(L"SetWeather"), slider(L"WeatherType", 4, 0, 12, 1, L""),
+    toggle(L"ShowAllGraces"), toggle(L"RevealMap"), toggle(L"FastTravelAnywhere"),
+    toggle(L"SpiritResummonWithoutRest"), toggle(L"SpiritSummonFarFromStones"),
+    toggle(L"UnlockFps"), slider(L"FpsLimit", 120, 30, 360, 10, L" FPS"), toggle(L"AllowUltrawide"),
+    slider(L"FullscreenRefreshHz", 0, 0, 240, 1, L" Hz"),
+    toggle(L"SkipIntroLogos"),
+    toggle(L"WeaponBleed"), toggle(L"WeaponPoison"), toggle(L"WeaponScarletRot"), toggle(L"WeaponFrostbite"),
+    toggle(L"WeaponSleep"),
+    slider(L"PhysicalDamagePercent", 100, 0, 500, 10), slider(L"MagicDamagePercent", 100, 0, 500, 10),
+    slider(L"FireDamagePercent", 100, 0, 500, 10), slider(L"LightningDamagePercent", 100, 0, 500, 10),
+    slider(L"HolyDamagePercent", 100, 0, 500, 10),
+    slider(L"WeaponScalingPercent", 100, 0, 500, 10), slider(L"WeaponWeightPercent", 100, 0, 500, 10),
+    slider(L"PhysicalDamageTakenPercent", 100, 0, 500, 10), slider(L"MagicDamageTakenPercent", 100, 0, 500, 10),
+    slider(L"FireDamageTakenPercent", 100, 0, 500, 10), slider(L"LightningDamageTakenPercent", 100, 0, 500, 10),
+    slider(L"HolyDamageTakenPercent", 100, 0, 500, 10),
+    slider(L"BleedBuildupPercent", 100, 0, 500, 10), slider(L"PoisonBuildupPercent", 100, 0, 500, 10),
+    slider(L"ScarletRotBuildupPercent", 100, 0, 500, 10), slider(L"FrostbiteBuildupPercent", 100, 0, 500, 10),
+    slider(L"SleepBuildupPercent", 100, 0, 500, 10), slider(L"MadnessBuildupPercent", 100, 0, 500, 10),
+    slider(L"DeathBlightBuildupPercent", 100, 0, 500, 10),
+    toggle(L"PermanentWeaponBuffs"), toggle(L"PermanentSelfBuffs"), toggle(L"PerfectGuard"),
+    slider(L"KnockbackDealtPercent", 100, 0, 500, 10), slider(L"KnockbackTakenPercent", 100, 0, 500, 10),
+    toggle(L"WeaponEffectsOnEnemies"),
+    toggle(L"RemoveEnemyImmunities"),
+    slider(L"CrimsonFlaskPercent", 100, 0, 500, 10), slider(L"CeruleanFlaskPercent", 100, 0, 500, 10),
+    slider(L"SpellStaminaCostPercent", 100, 0, 500, 10), toggle(L"SpellsUseOneSlot"), toggle(L"IgnoreSpellRequirements"),
+    slider(L"SkillFpCostPercent", 100, 0, 500, 10), toggle(L"Carry999Items"),
+    slider(L"SpeedItemPercent", 100, 25, 1300, 5),
+    slider(L"ShopPricePercent", 100, 0, 500, 10), toggle(L"CraftWithoutMaterials"),
+    slider(L"WeaponRequirementsPercent", 100, 0, 100, 5), toggle(L"UpgradeWithoutMaterials"),
+    toggle(L"HideHelmet"),
+};
+
+std::int16_t clamp_value(const Option& option, int value) noexcept {
+    if (option.kind == Kind::toggle) return value ? 1 : 0;
+    value = std::clamp(value, static_cast<int>(option.minimum), static_cast<int>(option.maximum));
+    value = option.minimum + (value - option.minimum) / option.step * option.step;
+    return static_cast<std::int16_t>(value);
+}
+
+// Optional extended ranges ([General] ExtendedRanges = 1, or the optional
+// package's marker NativeTweaks.ExtendedRanges.ini beside NativeTweaks.ini):
+// the sliders below use all 256 positions and get a scale row that multiplies
+// their value. Without it they keep the classic range and step listed here.
+constexpr int kScaleFactors[]{1, 2, 5, 10, 100};
+constexpr std::size_t kScaleCount = std::size(kScaleFactors);
+bool g_extended{};
+
+struct Scale {
+    Id id;
+    const wchar_t* key;
+    std::int16_t classic_minimum;
+    std::int16_t classic_maximum;
+    std::int16_t classic_step;
+    std::uint8_t index;
+    erui::RowHandle row;
+};
+
+Scale g_scales[]{
+    {player_poise, L"PlayerPoiseScale", 0, 500, 10, 0, ERUI_INVALID_ROW},
+    {damage_dealt, L"DamageDealtScale", 10, 1000, 10, 0, ERUI_INVALID_ROW},
+    {damage_taken, L"DamageTakenScale", 0, 1000, 10, 0, ERUI_INVALID_ROW},
+    {posture_dealt, L"PostureDamageDealtScale", 0, 500, 10, 0, ERUI_INVALID_ROW},
+    {posture_taken, L"PostureDamageTakenScale", 0, 500, 10, 0, ERUI_INVALID_ROW},
+    {status_buildup, L"StatusBuildupScale", 0, 500, 10, 0, ERUI_INVALID_ROW},
+    {enemy_hp, L"EnemyHpScale", 10, 1000, 10, 0, ERUI_INVALID_ROW},
+    {enemy_poise, L"EnemyPoiseScale", 0, 500, 10, 0, ERUI_INVALID_ROW},
+    {runes_gained, L"RunesGainedScale", 0, 1000, 10, 0, ERUI_INVALID_ROW},
+    {loot_drop, L"LootDropScale", 0, 1000, 10, 0, ERUI_INVALID_ROW},
+    {equip_weight, L"EquipWeightScale", 0, 200, 5, 0, ERUI_INVALID_ROW},
+    {stamina_cost, L"StaminaCostScale", 0, 300, 5, 0, ERUI_INVALID_ROW},
+    {spell_fp_cost, L"SpellFpCostScale", 0, 300, 5, 0, ERUI_INVALID_ROW},
+    {buff_weapon, L"BuffDurationWeaponScale", 25, 500, 25, 0, ERUI_INVALID_ROW},
+    {buff_self, L"BuffDurationSelfScale", 25, 500, 25, 0, ERUI_INVALID_ROW},
+    {buff_enemy, L"BuffDurationEnemyScale", 25, 500, 25, 0, ERUI_INVALID_ROW},
+    {ash_cost, L"SpiritAshCostScale", 0, 300, 10, 0, ERUI_INVALID_ROW},
+    {upgrade_cost, L"UpgradeCostScale", 0, 300, 10, 0, ERUI_INVALID_ROW},
+    {fov_percent, L"FovScale", 25, 200, 5, 0, ERUI_INVALID_ROW},
+    {camera_distance, L"CameraDistanceScale", 25, 500, 5, 0, ERUI_INVALID_ROW},
+    {hp_regen, L"HpRegenScale", -20, 20, 1, 0, ERUI_INVALID_ROW},
+    {fp_regen, L"FpRegenScale", -20, 20, 1, 0, ERUI_INVALID_ROW},
+    {stamina_regen, L"StaminaRegenScale", -100, 100, 5, 0, ERUI_INVALID_ROW},
+    {speed_global, L"SpeedGlobalScale", 25, 300, 5, 0, ERUI_INVALID_ROW},
+    {speed_attack, L"SpeedAttackScale", 25, 300, 5, 0, ERUI_INVALID_ROW},
+    {speed_spell, L"SpeedSpellScale", 25, 300, 5, 0, ERUI_INVALID_ROW},
+    {speed_roll, L"SpeedRollScale", 25, 300, 5, 0, ERUI_INVALID_ROW},
+    {speed_move, L"SpeedMoveScale", 25, 300, 5, 0, ERUI_INVALID_ROW},
+    {speed_jump, L"SpeedJumpScale", 25, 300, 5, 0, ERUI_INVALID_ROW},
+    {speed_item, L"SpeedItemScale", 25, 300, 5, 0, ERUI_INVALID_ROW},
+    {enemy_speed, L"EnemySpeedScale", 25, 300, 5, 0, ERUI_INVALID_ROW},
+    {torrent_speed, L"TorrentSpeedScale", 25, 300, 5, 0, ERUI_INVALID_ROW},
+};
+
+Scale* scale_of(Id id) noexcept {
+    if (!g_extended) return nullptr;
+    for (Scale& scale : g_scales)
+        if (scale.id == id) return &scale;
+    return nullptr;
+}
+// Effective value: the slider times its scale.
+int value_of(Id id) noexcept {
+    const int value = g_options[id].value;
+    const Scale* scale = scale_of(id);
+    return scale ? value * kScaleFactors[scale->index] : value;
+}
+
+// ---------------------------------------------------------------------------
+// Game state: debug flags, params, speed, regeneration
+
+game::Statics g_statics{};
+HANDLE g_param_event{};
+
+// ChrDbgFlags byte offsets.
+struct FlagBinding { Id id; std::ptrdiff_t offset; };
+constexpr FlagBinding kFlags[]{
+    {no_death, 0x1}, {torrent_no_death, 0x2}, {one_hit_kill, 0x3}, {infinite_items, 0x4},
+    {infinite_stamina, 0x5}, {infinite_fp, 0x6}, {infinite_arrows, 0x7}, {god_mode, 0xC},
+    {enemies_no_attack, 0xE}, {enemies_no_move, 0xF}, {enemies_no_ai, 0x10},
+    {skill_fp_cost, 0x12},  // "skills without FP": set while Skill FP cost is 0%
+    // Also tested in r121 (options removed): +0x8 enemies cannot see you,
+    // +0x9 they never target you, +0xA they cannot hear you.
+};
+
+void apply_flag(Id id) noexcept {
+    if (!g_statics.chr_dbg_flags) return;
+    // Skill FP cost at 0% also sets the "skills without FP" flag: with an empty
+    // FP bar the game otherwise still refuses the skill's effect.
+    const bool on = id == skill_fp_cost ? value_of(id) == 0 : value_of(id) != 0;
+    for (const auto& flag : kFlags)
+        if (flag.id == id)
+            game::write<std::uint8_t>(g_statics.chr_dbg_flags + flag.offset, on ? 1 : 0);
+}
+
+// Param multipliers. Original values are captured once, so every change is
+// computed from the game's own numbers and 100% restores them exactly.
+enum class FieldType : std::uint8_t { u8, u16, i16, u32, i32, f32 };
+
+struct ParamField {
+    Id id;
+    const wchar_t* param;
+    std::size_t row_size;
+    std::size_t offset;
+    FieldType type;
+    Id extra{count};  // second slider multiplied in (per element or per status)
+    Id lock{count};   // toggle that replaces the value with lock_value
+    float lock_value{};
+    bool cap{};       // the lock only lowers values above lock_value
+    bool stackable{}; // the lock only raises values above 1 (stackable items)
+};
+
+constexpr ParamField kParamFields[]{
+    {damage_dealt, L"AtkParam_Pc", 0x1C8, 0x3E, FieldType::u16, dmg_physical},   // physical correction
+    {damage_dealt, L"AtkParam_Pc", 0x1C8, 0x40, FieldType::u16, dmg_magic},      // magic
+    {damage_dealt, L"AtkParam_Pc", 0x1C8, 0x42, FieldType::u16, dmg_fire},       // fire
+    {damage_dealt, L"AtkParam_Pc", 0x1C8, 0x44, FieldType::u16, dmg_lightning},  // lightning
+    {damage_dealt, L"AtkParam_Pc", 0x1C8, 0x186, FieldType::u16, dmg_holy},      // holy
+    // NPC attacks use flat damage; their correction fields (+0x3E..) are empty
+    // (18 of 12855 rows in 2.7.1.0). atkPhys / Mag / Fire / Thun, then atkDark.
+    {damage_taken, L"AtkParam_Npc", 0x1C8, 0x50, FieldType::u16, taken_physical},
+    {damage_taken, L"AtkParam_Npc", 0x1C8, 0x52, FieldType::u16, taken_magic},
+    {damage_taken, L"AtkParam_Npc", 0x1C8, 0x54, FieldType::u16, taken_fire},
+    {damage_taken, L"AtkParam_Npc", 0x1C8, 0x56, FieldType::u16, taken_lightning},
+    {damage_taken, L"AtkParam_Npc", 0x1C8, 0x188, FieldType::u16, taken_holy},
+    {stamina_cost, L"BehaviorParam_PC", 0x20, 0x14, FieldType::i32},
+    // Magic (2.7.1.0 scan): FP +0x10 and stamina +0x12 per cast, then the
+    // charged cast at +0x5C / +0x5E; memory slots u8 +0x21 (1-3);
+    // Intelligence / Faith requirements u8 +0x22 / +0x23.
+    {spell_fp_cost, L"Magic", 0xA8, 0x10, FieldType::i16},
+    {spell_fp_cost, L"Magic", 0xA8, 0x5C, FieldType::i16},
+    {spell_stamina_cost, L"Magic", 0xA8, 0x12, FieldType::i16},
+    {spell_stamina_cost, L"Magic", 0xA8, 0x5E, FieldType::i16},
+    {spell_one_slot, L"Magic", 0xA8, 0x21, FieldType::u8, count, spell_one_slot, 1.0f, true},
+    {spell_no_requirements, L"Magic", 0xA8, 0x22, FieldType::u8, count, spell_no_requirements, 0.0f},
+    {spell_no_requirements, L"Magic", 0xA8, 0x23, FieldType::u8, count, spell_no_requirements, 0.0f},
+    // SwordArtsParam (row 0x20, 278 Ashes of War): FP of the main use +0x12,
+    // of the charged / held stage +0x14 and of the follow-up +0x16 (-1 = none).
+    {skill_fp_cost, L"SwordArtsParam", 0x20, 0x12, FieldType::i16},
+    {skill_fp_cost, L"SwordArtsParam", 0x20, 0x14, FieldType::i16},
+    {skill_fp_cost, L"SwordArtsParam", 0x20, 0x16, FieldType::i16},
+    // EquipParamGoods (2.7.1.0 scan): carried maximum s16 +0x3A (1, 99, 999...)
+    // and stored maximum +0x70 (mostly 600). Unique items (1) are left alone.
+    {carry_max, L"EquipParamGoods", 0xB0, 0x3A, FieldType::i16, count, carry_max, 999.0f, false, true},
+    {carry_max, L"EquipParamGoods", 0xB0, 0x70, FieldType::i16, count, carry_max, 999.0f, false, true},
+    // Player poise damage is the weapon's saWeaponDamage times the attack's
+    // atkSuperArmorCorrection, plus atkSuperArmor (spells and fixed hits). The
+    // weapon value is cached on equip, so the per-attack fields are scaled instead.
+    {posture_dealt, L"AtkParam_Pc", 0x1C8, 0x84, FieldType::f32},    // atkSuperArmor
+    {posture_dealt, L"AtkParam_Pc", 0x1C8, 0x1B0, FieldType::f32},   // atkSuperArmorCorrection
+    {posture_taken, L"AtkParam_Npc", 0x1C8, 0x84, FieldType::f32},
+    {equip_weight, L"EquipParamWeapon", 0x298, 0x10, FieldType::f32, weapon_weight},
+    // correctStrength / Agility / Magic / Faith follow sellValue (+0x20).
+    {weapon_scaling, L"EquipParamWeapon", 0x298, 0x24, FieldType::f32},
+    {weapon_scaling, L"EquipParamWeapon", 0x298, 0x28, FieldType::f32},
+    {weapon_scaling, L"EquipParamWeapon", 0x298, 0x2C, FieldType::f32},
+    {weapon_scaling, L"EquipParamWeapon", 0x298, 0x30, FieldType::f32},
+    // physGuardCutRate / mag / fire / thun follow correctFaith; 100 blocks all.
+    {perfect_guard, L"EquipParamWeapon", 0x298, 0x34, FieldType::f32, count, perfect_guard, 100.0f},
+    {perfect_guard, L"EquipParamWeapon", 0x298, 0x38, FieldType::f32, count, perfect_guard, 100.0f},
+    {perfect_guard, L"EquipParamWeapon", 0x298, 0x3C, FieldType::f32, count, perfect_guard, 100.0f},
+    {perfect_guard, L"EquipParamWeapon", 0x298, 0x40, FieldType::f32, count, perfect_guard, 100.0f},
+    // knockbackDist (+0x10) precedes hitStopTime and spEffectId0 (+0x18); used only once
+    // sync_weapon_effects has confirmed those slots (g_atk_layout_ok).
+    {knockback_dealt, L"AtkParam_Pc", 0x1C8, 0x10, FieldType::f32},
+    {knockback_taken, L"AtkParam_Npc", 0x1C8, 0x10, FieldType::f32},
+    {equip_weight, L"EquipParamProtector", 0x1A0, 0x24, FieldType::f32},
+    {player_poise, L"EquipParamProtector", 0x1A0, 0x10, FieldType::f32},  // saDurability (armour poise)
+    {status_buildup, L"SpEffectParam", 0x390, 0xCC, FieldType::i32, buildup_poison},
+    {status_buildup, L"SpEffectParam", 0x390, 0xD0, FieldType::i32, buildup_rot},
+    {status_buildup, L"SpEffectParam", 0x390, 0xD4, FieldType::i32, buildup_bleed},
+    {status_buildup, L"SpEffectParam", 0x390, 0xD8, FieldType::i32, buildup_blight},
+    {status_buildup, L"SpEffectParam", 0x390, 0x1A8, FieldType::i32, buildup_frost},
+    {status_buildup, L"SpEffectParam", 0x390, 0x338, FieldType::i32, buildup_sleep},
+    {status_buildup, L"SpEffectParam", 0x390, 0x33C, FieldType::i32, buildup_madness},
+    {enemy_hp, L"NpcParam", 0x2E0, 0x24, FieldType::u32},
+    {enemy_poise, L"NpcParam", 0x2E0, 0x2A8, FieldType::f32},  // superArmorDurability
+    {runes_gained, L"NpcParam", 0x2E0, 0x2C, FieldType::u32},
+    {camera_distance, L"LockCamParam", 0x80, 0x0, FieldType::f32},  // camDistTarget
+    {ash_cost, L"EquipParamGoods", 0xB0, 0x80, FieldType::i16},     // consumeMP (spirit ashes)
+    {ash_cost, L"EquipParamGoods", 0xB0, 0x82, FieldType::i16},     // consumeHP
+    {upgrade_cost, L"EquipParamWeapon", 0x298, 0x1C, FieldType::i32},  // reinforcePrice
+    // Spirit ash upgrades (Roderika): EquipParamGoods.reinforcePrice s32 +0x8C,
+    // runes per level (2.7.1.0: 830 spirit ash rows, 0 for other goods).
+    {upgrade_cost, L"EquipParamGoods", 0xB0, 0x8C, FieldType::i32},
+    // ShopLineupParam (row 0x34, 1296 rows in 2.7.1.0): price s32 +0x4, in
+    // the currency of costType (+0x18: runes for 1137 rows, else items such as
+    // Dragon Hearts). Trades that ask for a material set (mtrlId +0x8) keep it.
+    {shop_price, L"ShopLineupParam", 0x34, 0x4, FieldType::i32},
+    // EquipParamWeapon properStrength / Agility / Magic / Faith u8 +0xF2..+0xF5
+    // and properLuck u8 +0x195 (2.7.1.0: Longsword 10 Str, Uchigatana 11 Str).
+    {weapon_requirements, L"EquipParamWeapon", 0x298, 0xF2, FieldType::u8},
+    {weapon_requirements, L"EquipParamWeapon", 0x298, 0xF3, FieldType::u8},
+    {weapon_requirements, L"EquipParamWeapon", 0x298, 0xF4, FieldType::u8},
+    {weapon_requirements, L"EquipParamWeapon", 0x298, 0xF5, FieldType::u8},
+    {weapon_requirements, L"EquipParamWeapon", 0x298, 0x195, FieldType::u8},
+};
+
+struct ParamState {
+    bool attempted{};
+    bool ready{};
+    game::ParamTable table{};
+    std::vector<double> original{};
+    int applied_percent{100};
+};
+
+// Infinite poise overrides the poise sliders with a value no hit can deplete.
+constexpr int kLockedPercent = -1;
+constexpr double kLockedPoise = 1000000.0;
+
+// Set once the AtkParam SpEffect slots are confirmed (see sync_weapon_effects).
+bool g_atk_layout_ok{};
+
+int target_percent(const ParamField& field) noexcept {
+    if (field.id == player_poise && value_of(player_poise_lock)) return kLockedPercent;
+    if (field.id == enemy_poise && value_of(enemy_poise_lock)) return kLockedPercent;
+    if ((field.id == knockback_dealt || field.id == knockback_taken) &&
+        !g_atk_layout_ok) return 100;
+    if (field.lock != count) return value_of(field.lock) ? kLockedPercent : 100;
+    if (field.extra != count) return value_of(field.id) * value_of(field.extra) / 100;
+    return value_of(field.id);
+}
+
+ParamState g_param_states[std::size(kParamFields)]{};
+
+double read_field(std::uintptr_t address, FieldType type) noexcept {
+    switch (type) {
+    case FieldType::f32: { float v{}; game::read(address, v); return v; }
+    case FieldType::u8: { std::uint8_t v{}; game::read(address, v); return v; }
+    case FieldType::u16: { std::uint16_t v{}; game::read(address, v); return v; }
+    case FieldType::i16: { std::int16_t v{}; game::read(address, v); return v; }
+    case FieldType::u32: { std::uint32_t v{}; game::read(address, v); return v; }
+    default: { std::int32_t v{}; game::read(address, v); return v; }
+    }
+}
+
+void write_field(std::uintptr_t address, FieldType type, double scaled) noexcept {
+    if (type == FieldType::f32) {
+        game::write(address, static_cast<float>(scaled));
+        return;
+    }
+    const auto value = static_cast<std::int64_t>(scaled);
+    switch (type) {
+    case FieldType::u8:
+        game::write(address, static_cast<std::uint8_t>(std::clamp<std::int64_t>(value, 0, 0xFF)));
+        break;
+    case FieldType::u16:
+        game::write(address, static_cast<std::uint16_t>(std::clamp<std::int64_t>(value, 0, 0xFFFF)));
+        break;
+    case FieldType::i16:
+        game::write(address, static_cast<std::int16_t>(std::clamp<std::int64_t>(value, -0x8000, 0x7FFF)));
+        break;
+    case FieldType::u32:
+        game::write(address, static_cast<std::uint32_t>(std::clamp<std::int64_t>(value, 0, 0xFFFFFFFFll)));
+        break;
+    default:
+        game::write(address, static_cast<std::int32_t>(std::clamp<std::int64_t>(value, INT32_MIN, INT32_MAX)));
+        break;
+    }
+}
+
+// Runs on the param worker. Tables appear once the regulation file is loaded.
+void sync_params() noexcept {
+    for (std::size_t i = 0; i < std::size(kParamFields); ++i) {
+        const auto& field = kParamFields[i];
+        auto& state = g_param_states[i];
+        if (state.attempted) continue;  // table found with an unexpected layout
+        if (!state.ready) {
+            game::ParamTable table;
+            // Fields of one param share its table, so it is found and logged once.
+            bool shared{};
+            for (std::size_t j = 0; j < i && !shared; ++j)
+                if (g_param_states[j].ready && !wcscmp(kParamFields[j].param, field.param)) {
+                    table = g_param_states[j].table;
+                    shared = true;
+                }
+            // find_param logs only once the table exists, so early retries stay quiet.
+            if (!shared && !game::find_param(g_statics, field.param, field.row_size, table, g_log)) {
+                if (table.file) state.attempted = true;
+                continue;
+            }
+            state.table = std::move(table);
+            state.original.clear();
+            state.original.reserve(state.table.rows.size());
+            for (const auto row : state.table.rows)
+                state.original.push_back(read_field(row + field.offset, field.type));
+            state.ready = true;
+            state.applied_percent = 100;
+        }
+        const int percent = target_percent(field);
+        if (percent == state.applied_percent) continue;
+        for (std::size_t r = 0; r < state.table.rows.size(); ++r) {
+            double locked = field.lock != count ? field.lock_value : kLockedPoise;
+            if (field.cap) locked = std::min<double>(state.original[r], locked);  // only lowers
+            if (field.stackable) locked = state.original[r] > 1 ? std::max<double>(state.original[r], locked)
+                                                                : state.original[r];
+            // Negative values are markers (-1 = unused), never amounts: keep them.
+            const double scaled = state.original[r] < 0 ? state.original[r] : state.original[r] * percent / 100.0;
+            write_field(state.table.rows[r] + field.offset, field.type,
+                percent != kLockedPercent ? scaled : locked);
+        }
+        state.applied_percent = percent;
+        if (field.stackable) {
+            std::size_t raised{};
+            for (const double original : state.original)
+                if (original > 1 && original < field.lock_value) ++raised;
+            wchar_t message[160]{};
+            swprintf_s(message, L"Carry limits: %s at +0x%zX on %zu stackable items.",
+                percent == kLockedPercent ? L"999" : L"restored", field.offset, raised);
+            log(message);
+        }
+        if (field.id == shop_price || (field.id == weapon_requirements && field.offset == 0xF2)) {
+            wchar_t message[160]{};
+            swprintf_s(message, L"%s: %d%% on %zu %s rows.",
+                field.id == shop_price ? L"Shop prices" : L"Weapon requirements", percent,
+                state.table.rows.size(), field.param);
+            log(message);
+        }
+    }
+}
+
+// Enemy drops: each ItemLotParam row holds 8 weighted slots (lotItemId at
+// 0x0 + 4k, lotItemBasePoint at 0x40 + 2k). A slot with item id 0 is the
+// "no drop" outcome, so only the weights of real items are scaled.
+struct LootState {
+    bool attempted{};
+    bool ready{};
+    game::ParamTable table{};
+    std::vector<std::uint16_t> original{};  // 8 weights per row
+    int applied_percent{100};
+};
+
+LootState g_loot{};
+
+void sync_loot() noexcept {
+    if (g_loot.attempted) return;
+    if (!g_loot.ready) {
+        game::ParamTable table;
+        if (!game::find_param(g_statics, L"ItemLotParam_enemy", 0x98, table, g_log)) {
+            if (table.file) g_loot.attempted = true;
+            return;
+        }
+        g_loot.table = std::move(table);
+        g_loot.original.assign(g_loot.table.rows.size() * 8, 0);
+        for (std::size_t r = 0; r < g_loot.table.rows.size(); ++r)
+            for (std::size_t k = 0; k < 8; ++k)
+                game::read(g_loot.table.rows[r] + 0x40 + k * 2, g_loot.original[r * 8 + k]);
+        g_loot.ready = true;
+        g_loot.applied_percent = 100;
+    }
+    const int percent = value_of(loot_drop);
+    if (percent == g_loot.applied_percent) return;
+    for (std::size_t r = 0; r < g_loot.table.rows.size(); ++r) {
+        const auto row = g_loot.table.rows[r];
+        for (std::size_t k = 0; k < 8; ++k) {
+            std::int32_t item{};
+            if (!game::read(row + k * 4, item) || item == 0) continue;
+            const auto scaled = static_cast<std::int64_t>(g_loot.original[r * 8 + k]) * percent / 100;
+            game::write(row + 0x40 + k * 2, static_cast<std::uint16_t>(std::clamp<std::int64_t>(scaled, 0, 0xFFFF)));
+        }
+    }
+    g_loot.applied_percent = percent;
+}
+
+// Effect durations: SpEffectParam.effectEndurance (f32 +0x8, -1 permanent, 0
+// instant). Only timed effects of 5-999 s are touched, so short internal
+// helpers and permanent passives keep their values. Categories, first match:
+// weapon = wepParamChange (+0x158) set; enemy = effectTargetOpposeTarget
+// (+0x16C bit 0); self = self or friendly target (+0x16C bits 2/1) that
+// applies to the player (+0x15F bit 3).
+struct BuffState {
+    bool attempted{};
+    bool ready{};
+    std::vector<std::uintptr_t> rows[3]{};
+    std::vector<float> original[3]{};
+    int applied_percent[3]{100, 100, 100};
+};
+
+BuffState g_buffs{};
+constexpr Id kBuffIds[3]{buff_weapon, buff_self, buff_enemy};
+
+void sync_buffs() noexcept {
+    if (g_buffs.attempted) return;
+    if (!g_buffs.ready) {
+        game::ParamTable table;
+        if (!game::find_param(g_statics, L"SpEffectParam", 0x390, table, g_log)) {
+            if (table.file) g_buffs.attempted = true;
+            return;
+        }
+        for (const auto row : table.rows) {
+            float duration{};
+            std::uint8_t weapon{}, targets{}, affiliation{};
+            if (!game::read(row + 0x8, duration) || duration < 5.0f || duration > 999.0f) continue;
+            game::read(row + 0x158, weapon);
+            game::read(row + 0x16C, targets);
+            game::read(row + 0x15F, affiliation);
+            int category = -1;
+            if (weapon) category = 0;
+            else if (targets & 0x1) category = 2;
+            else if ((targets & 0x6) && (affiliation & 0x8)) category = 1;
+            if (category < 0) continue;
+            g_buffs.rows[category].push_back(row);
+            g_buffs.original[category].push_back(duration);
+        }
+        wchar_t message[160]{};
+        swprintf_s(message, L"Effect durations: %zu weapon, %zu self, %zu enemy SpEffectParam rows.",
+            g_buffs.rows[0].size(), g_buffs.rows[1].size(), g_buffs.rows[2].size());
+        log(message);
+        g_buffs.ready = true;
+    }
+    // Permanent buffs use effectEndurance -1, the game's own "never expires".
+    constexpr Id kForeverIds[3]{buff_weapon_forever, buff_self_forever, count};
+    for (int c = 0; c < 3; ++c) {
+        const bool forever = kForeverIds[c] != count && value_of(kForeverIds[c]);
+        const int percent = forever ? kLockedPercent : value_of(kBuffIds[c]);
+        if (percent == g_buffs.applied_percent[c]) continue;
+        for (std::size_t r = 0; r < g_buffs.rows[c].size(); ++r)
+            game::write(g_buffs.rows[c][r] + 0x8, forever ? -1.0f : g_buffs.original[c][r] * percent / 100.0f);
+        g_buffs.applied_percent[c] = percent;
+    }
+}
+
+// Fast travel: MapDefaultInfoParam.enableFastTravelEventFlagId (+0x4) gates
+// warping from closed maps such as legacy dungeons; 0 means always allowed.
+// Riding Torrent anywhere was investigated in r121 and dropped: byte +0x31 of
+// MapDefaultInfoParam is 1 on the 100 dungeon maps and 0 on open-world tiles,
+// but clearing it changes nothing; RideParam lists mount types and
+// PlayRegionParam multiplayer regions. The no-ride areas (cave mouths, boss
+// arenas) are regions in the map files, outside the params.
+struct TravelState {
+    bool attempted{};
+    bool ready{};
+    game::ParamTable table{};
+    std::vector<std::uint32_t> original{};
+    // Warp prohibition SpEffects (TGA "Warp out of uncleared mini-dungeons"):
+    // SpEffectParam.stateInfo (+0x156) of row 4270 is the "can't warp" state;
+    // every row sharing that state is cleared while the option is on.
+    std::vector<std::uintptr_t> effects{};
+    std::uint16_t warp_state{};
+    bool applied{};
+};
+
+TravelState g_travel{};
+
+void find_warp_effects() noexcept {
+    game::ParamTable table;
+    if (!game::find_param(g_statics, L"SpEffectParam", 0x390, table, g_log)) return;
+    for (std::size_t i = 0; i < table.rows.size(); ++i) {
+        std::uint32_t id{};
+        if (!game::read(table.file + 0x40 + i * 0x18, id) || id != 4270) continue;
+        game::read(table.rows[i] + 0x156, g_travel.warp_state);
+        break;
+    }
+    if (g_travel.warp_state) {
+        for (const auto row : table.rows) {
+            std::uint16_t state{};
+            if (game::read(row + 0x156, state) && state == g_travel.warp_state)
+                g_travel.effects.push_back(row);
+        }
+    }
+    wchar_t message[160]{};
+    swprintf_s(message, L"Fast travel: warp-block state %u on %zu SpEffectParam rows.",
+        g_travel.warp_state, g_travel.effects.size());
+    log(message);
+}
+
+void sync_travel() noexcept {
+    if (g_travel.attempted) return;
+    if (!g_travel.ready) {
+        game::ParamTable table;
+        if (!game::find_param(g_statics, L"MapDefaultInfoParam", 0x40, table, g_log)) {
+            if (table.file) g_travel.attempted = true;
+            return;
+        }
+        find_warp_effects();
+        g_travel.table = std::move(table);
+        g_travel.original.assign(g_travel.table.rows.size(), 0);
+        std::size_t gated{};
+        for (std::size_t r = 0; r < g_travel.table.rows.size(); ++r) {
+            game::read(g_travel.table.rows[r] + 0x4, g_travel.original[r]);
+            if (g_travel.original[r]) ++gated;
+        }
+        wchar_t message[160]{};
+        swprintf_s(message, L"Fast travel: %zu/%zu MapDefaultInfoParam rows gated by a flag.",
+            gated, g_travel.original.size());
+        log(message);
+        g_travel.ready = true;
+        g_travel.applied = false;
+    }
+    const bool want = value_of(fast_travel_anywhere) != 0;
+    if (want == g_travel.applied) return;
+    for (std::size_t r = 0; r < g_travel.table.rows.size(); ++r)
+        game::write<std::uint32_t>(g_travel.table.rows[r] + 0x4, want ? 0u : g_travel.original[r]);
+    for (const auto row : g_travel.effects)
+        game::write<std::uint16_t>(row + 0x156, want ? 0 : g_travel.warp_state);
+    g_travel.applied = want;
+}
+
+// Spirit summoning: BuddyStoneParam (row 0x40). summonedEventFlagId (+0xC)
+// is raised after a summon and locks that monument until the flag resets on
+// rest, so 0 lets you summon again. activateRange (+0x1C, u16 metres) and
+// overwriteActivateRegionEntityId (+0x20) limit where a monument enables
+// summoning; the widest range and no region open it across the whole area.
+struct BuddyState {
+    bool attempted{};
+    bool ready{};
+    game::ParamTable table{};
+    std::vector<std::uint32_t> flags{};
+    std::vector<std::uint16_t> ranges{};
+    std::vector<std::uint32_t> regions{};
+    bool applied_no_rest{};
+    bool applied_anywhere{};
+};
+
+BuddyState g_buddy{};
+constexpr std::uint16_t kBuddyWideRange = 999;
+
+void sync_buddy() noexcept {
+    if (g_buddy.attempted) return;
+    if (!g_buddy.ready) {
+        game::ParamTable table;
+        if (!game::find_param(g_statics, L"BuddyStoneParam", 0x40, table, g_log)) {
+            if (table.file) g_buddy.attempted = true;
+            return;
+        }
+        g_buddy.table = std::move(table);
+        const std::size_t rows = g_buddy.table.rows.size();
+        g_buddy.flags.assign(rows, 0);
+        g_buddy.ranges.assign(rows, 0);
+        g_buddy.regions.assign(rows, 0);
+        for (std::size_t r = 0; r < rows; ++r) {
+            const auto row = g_buddy.table.rows[r];
+            game::read(row + 0xC, g_buddy.flags[r]);
+            game::read(row + 0x1C, g_buddy.ranges[r]);
+            game::read(row + 0x20, g_buddy.regions[r]);
+        }
+        wchar_t message[128]{};
+        swprintf_s(message, L"Spirit summoning: %zu BuddyStoneParam rows.", rows);
+        log(message);
+        g_buddy.ready = true;
+    }
+    const bool no_rest = value_of(ash_no_rest) != 0;
+    if (no_rest != g_buddy.applied_no_rest) {
+        for (std::size_t r = 0; r < g_buddy.table.rows.size(); ++r)
+            game::write<std::uint32_t>(g_buddy.table.rows[r] + 0xC, no_rest ? 0u : g_buddy.flags[r]);
+        g_buddy.applied_no_rest = no_rest;
+    }
+    const bool anywhere = value_of(ash_anywhere) != 0;
+    if (anywhere != g_buddy.applied_anywhere) {
+        for (std::size_t r = 0; r < g_buddy.table.rows.size(); ++r) {
+            const auto row = g_buddy.table.rows[r];
+            game::write<std::uint16_t>(row + 0x1C, anywhere ? kBuddyWideRange : g_buddy.ranges[r]);
+            game::write<std::uint32_t>(row + 0x20, anywhere ? 0u : g_buddy.regions[r]);
+        }
+        g_buddy.applied_anywhere = anywhere;
+    }
+}
+
+// Weapon effects (beta): each toggle adds an on-hit SpEffect to your attacks
+// through the free AtkParam_Pc.spEffectId0-4 slots (s32 +0x18..+0x28; -1 or
+// 0 is free). Attack params are read on every hit, like the damage sliders.
+// The SpEffect for each status is the one the game itself uses most for that
+// buildup: first from weapons (EquipParamWeapon.spEffectBehaviorId0-2, s32
+// +0x44..+0x4C), else from attacks (AtkParam_Pc / AtkParam_Npc slots). Only
+// rows that build up exactly one status count, and both offsets are checked
+// against the real SpEffect ids before anything is written.
+struct WeaponEffect { Id id; std::size_t buildup; const wchar_t* name; };
+constexpr WeaponEffect kWeaponEffects[]{
+    {weapon_bleed, 0xD4, L"bleed"}, {weapon_poison, 0xCC, L"poison"}, {weapon_rot, 0xD0, L"scarlet rot"},
+    {weapon_frost, 0x1A8, L"frostbite"}, {weapon_sleep, 0x338, L"sleep"},
+};
+constexpr std::size_t kWeaponEffectCount = std::size(kWeaponEffects);
+constexpr std::size_t kAtkSlots = 5;
+constexpr std::size_t kAtkSlotOffset = 0x18;
+constexpr std::size_t kWeaponSlots = 3;
+constexpr std::size_t kWeaponSlotOffset = 0x44;
+
+struct WeaponEffectState {
+    bool attempted{};
+    bool ready{};
+    game::ParamTable attacks{};
+    std::vector<std::int32_t> original{};  // kAtkSlots per row
+    std::int32_t effect[kWeaponEffectCount]{};  // SpEffect id, 0 when not found
+    game::ParamTable npc_attacks{};             // enemies, NPCs and spirit ashes
+    std::vector<std::int32_t> npc_original{};
+    std::uint32_t applied_mask{};
+    std::uint32_t applied_npc_mask{};
+};
+
+WeaponEffectState g_weapon_effects{};
+
+// Sorted (id, row) pairs of SpEffectParam.
+using EffectIndex = std::vector<std::pair<std::int32_t, std::uintptr_t>>;
+using EffectCounts = std::vector<std::pair<std::int32_t, int>>;
+
+std::uintptr_t effect_row(const EffectIndex& index, std::int32_t id) noexcept {
+    const auto it = std::lower_bound(index.begin(), index.end(), std::make_pair(id, std::uintptr_t{}));
+    return it != index.end() && it->first == id ? it->second : 0;
+}
+
+// Status built up by this SpEffect, or -1 for none or several.
+int effect_status(const EffectIndex& index, std::int32_t id) noexcept {
+    const auto row = id > 0 ? effect_row(index, id) : 0;
+    if (!row) return -1;
+    // Death blight (+0xD8) and madness (+0x33C) are not offered, but a row
+    // that also builds them still counts as a mixed effect.
+    for (const std::size_t other : {std::size_t{0xD8}, std::size_t{0x33C}}) {
+        std::int32_t buildup{};
+        if (game::read(row + other, buildup) && buildup > 0) return -1;
+    }
+    int found = -1;
+    for (std::size_t s = 0; s < kWeaponEffectCount; ++s) {
+        std::int32_t buildup{};
+        if (!game::read(row + kWeaponEffects[s].buildup, buildup) || buildup <= 0) continue;
+        if (found >= 0) return -1;
+        found = static_cast<int>(s);
+    }
+    return found;
+}
+
+// Counts the slot values of a table that name a single-status SpEffect.
+// Returns false when too many filled slots are not SpEffect ids at all, which
+// means the offset does not match this game version.
+bool count_effect_refs(const game::ParamTable& table, std::size_t offset, std::size_t slots,
+    const EffectIndex& index, EffectCounts (&counts)[kWeaponEffectCount]) {
+    std::size_t filled{}, valid{};
+    for (const auto row : table.rows) {
+        for (std::size_t k = 0; k < slots; ++k) {
+            std::int32_t id{};
+            if (!game::read(row + offset + k * 4, id) || id <= 0) continue;
+            ++filled;
+            if (!effect_row(index, id)) continue;
+            ++valid;
+            const int status = effect_status(index, id);
+            if (status < 0) continue;
+            auto& list = counts[status];
+            const auto it = std::find_if(list.begin(), list.end(), [id](const auto& e) { return e.first == id; });
+            if (it == list.end()) list.push_back({id, 1});
+            else ++it->second;
+        }
+    }
+    return filled > 0 && valid * 10 >= filled * 9;
+}
+
+std::int32_t most_used(const EffectCounts& list) noexcept {
+    std::int32_t best{};
+    int uses{};
+    for (const auto& [id, n] : list)
+        if (n > uses || (n == uses && id < best)) { best = id; uses = n; }
+    return best;
+}
+
+std::int32_t effect_buildup(const EffectIndex& index, std::int32_t id, std::size_t s) noexcept {
+    std::int32_t buildup{};
+    if (const auto row = id > 0 ? effect_row(index, id) : 0)
+        game::read(row + kWeaponEffects[s].buildup, buildup);
+    return buildup;
+}
+
+// Each row starts from its own slots; chosen effects fill the free ones in
+// menu order, so a row with few free slots gets the first effects only.
+void fill_effect_slots(const game::ParamTable& table, const std::vector<std::int32_t>& original,
+    std::uint32_t mask, const std::int32_t (&ids)[kWeaponEffectCount]) noexcept {
+    if (original.size() != table.rows.size() * kAtkSlots) return;
+    for (std::size_t r = 0; r < table.rows.size(); ++r) {
+        std::int32_t slots[kAtkSlots]{};
+        std::memcpy(slots, &original[r * kAtkSlots], sizeof(slots));
+        std::size_t next{};
+        for (std::size_t s = 0; s < kWeaponEffectCount; ++s) {
+            if (!(mask & (1u << s))) continue;
+            while (next < kAtkSlots && slots[next] > 0) ++next;
+            if (next == kAtkSlots) break;
+            slots[next++] = ids[s];
+        }
+        for (std::size_t k = 0; k < kAtkSlots; ++k)
+            game::write(table.rows[r] + kAtkSlotOffset + k * 4, slots[k]);
+    }
+}
+
+void read_effect_slots(const game::ParamTable& table, std::vector<std::int32_t>& original) {
+    original.assign(table.rows.size() * kAtkSlots, -1);
+    for (std::size_t r = 0; r < table.rows.size(); ++r)
+        for (std::size_t k = 0; k < kAtkSlots; ++k)
+            game::read(table.rows[r] + kAtkSlotOffset + k * 4, original[r * kAtkSlots + k]);
+}
+
+// Sorted (row id, row address) pairs of any param table.
+EffectIndex index_rows(const game::ParamTable& table) {
+    EffectIndex index;
+    index.reserve(table.rows.size());
+    for (std::size_t i = 0; i < table.rows.size(); ++i) {
+        std::int32_t id{};
+        if (game::read(table.file + 0x40 + i * 0x18, id)) index.push_back({id, table.rows[i]});
+    }
+    std::sort(index.begin(), index.end());
+    return index;
+}
+
+
+void sync_weapon_effects() noexcept {
+    auto& state = g_weapon_effects;
+    if (state.attempted) return;
+    if (!state.ready) {
+        game::ParamTable effects, attacks;
+        if (!game::find_param(g_statics, L"SpEffectParam", 0x390, effects, g_log)) {
+            if (effects.file) state.attempted = true;
+            return;
+        }
+        if (!game::find_param(g_statics, L"AtkParam_Pc", 0x1C8, attacks, g_log)) {
+            if (attacks.file) state.attempted = true;
+            return;
+        }
+        try {
+            EffectIndex index;
+            index.reserve(effects.rows.size());
+            for (std::size_t i = 0; i < effects.rows.size(); ++i) {
+                std::int32_t id{};
+                if (game::read(effects.file + 0x40 + i * 0x18, id)) index.push_back({id, effects.rows[i]});
+            }
+            std::sort(index.begin(), index.end());
+
+            EffectCounts weapon_refs[kWeaponEffectCount];
+            EffectCounts attack_refs[kWeaponEffectCount];
+            if (!count_effect_refs(attacks, kAtkSlotOffset, kAtkSlots, index, attack_refs)) {
+                log(L"Weapon effects: AtkParam_Pc SpEffect slots not recognised; options disabled.");
+                state.attempted = true;
+                return;
+            }
+            g_atk_layout_ok = true;
+            // Enemy attacks come last: their effects are made to land on the
+            // player and may not apply to AI characters.
+            EffectCounts npc_refs[kWeaponEffectCount];
+            game::ParamTable npc_attacks;
+            if (game::find_param(g_statics, L"AtkParam_Npc", 0x1C8, npc_attacks, g_log) &&
+                count_effect_refs(npc_attacks, kAtkSlotOffset, kAtkSlots, index, npc_refs)) {
+                state.npc_attacks = std::move(npc_attacks);
+                read_effect_slots(state.npc_attacks, state.npc_original);
+            }
+            game::ParamTable weapons;
+            if (game::find_param(g_statics, L"EquipParamWeapon", 0x298, weapons, g_log) &&
+                !count_effect_refs(weapons, kWeaponSlotOffset, kWeaponSlots, index, weapon_refs)) {
+                for (auto& list : weapon_refs) list.clear();
+                log(L"Weapon effects: EquipParamWeapon SpEffect slots not recognised; using attacks only.");
+            }
+            for (std::size_t s = 0; s < kWeaponEffectCount; ++s) {
+                // Weapons first, then player attacks (spells, skills), then enemies.
+                const EffectCounts* sources[]{&weapon_refs[s], &attack_refs[s], &npc_refs[s]};
+                constexpr const wchar_t* kSourceNames[]{L"weapons", L"player attacks", L"enemy attacks"};
+                std::size_t source{};
+                while (source + 1 < std::size(sources) && sources[source]->empty()) ++source;
+                const EffectCounts& refs = *sources[source];
+                state.effect[s] = most_used(refs);
+                wchar_t message[200]{};
+                swprintf_s(message, L"Weapon effects: %s uses SpEffect %d (buildup %d, from %s, %zu candidates).",
+                    kWeaponEffects[s].name, state.effect[s], effect_buildup(index, state.effect[s], s),
+                    kSourceNames[source], refs.size());
+                log(message);
+            }
+            state.attacks = std::move(attacks);
+            read_effect_slots(state.attacks, state.original);
+        } catch (...) {
+            state.attempted = true;
+            return;
+        }
+        state.ready = true;
+        state.applied_mask = 0;
+        state.applied_npc_mask = 0;
+    }
+    std::uint32_t mask{};
+    for (std::size_t s = 0; s < kWeaponEffectCount; ++s)
+        if (value_of(kWeaponEffects[s].id) && state.effect[s]) mask |= 1u << s;
+    const std::uint32_t npc_mask = value_of(weapon_effects_enemies) ? mask : 0;
+    if (mask != state.applied_mask) fill_effect_slots(state.attacks, state.original, mask, state.effect);
+    if (npc_mask != state.applied_npc_mask)
+        fill_effect_slots(state.npc_attacks, state.npc_original, npc_mask, state.effect);
+    state.applied_mask = mask;
+    state.applied_npc_mask = npc_mask;
+}
+
+// Enemy immunities (beta): NpcParam stores one u16 resistance per status, and
+// 999 means immune. Columns found by scanning 2.7.1.0 data (share of enemies
+// immune in brackets): +0x108 poison (29%), +0x10A rot (22%), +0x10C bleed
+// (29%), +0x10E death blight (99%), +0x126 sleep (40%), +0x128 madness (91%),
+// +0x1E0 frostbite (26%). Each column is checked against the loaded table
+// before use. While the option is on, each 999 becomes that column's median,
+// so the enemy can be afflicted like a typical one.
+constexpr std::size_t kResistColumns[]{0x108, 0x10A, 0x10C, 0x10E, 0x126, 0x128, 0x1E0};
+struct ImmunityState {
+    bool attempted{};
+    bool ready{};
+    game::ParamTable table{};
+    std::vector<std::size_t> columns{};
+    std::vector<std::uint16_t> medians{};
+    std::vector<std::pair<std::uintptr_t, std::size_t>> immune_cells{};  // address, column
+    bool applied{};
+};
+
+ImmunityState g_immunity{};
+constexpr std::uint16_t kImmune = 999;
+
+void find_resist_columns() {
+    auto& state = g_immunity;
+    std::vector<std::uintptr_t> enemies;
+    for (const auto row : state.table.rows) {
+        std::uint32_t hp{};
+        if (game::read(row + 0x24, hp) && hp > 0) enemies.push_back(row);
+    }
+    if (enemies.size() < 100) return;
+    std::vector<std::uint16_t> values;
+    for (const std::size_t offset : kResistColumns) {
+        std::size_t immune{}, bad{};
+        values.clear();
+        for (const auto row : enemies) {
+            std::uint16_t v{};
+            if (!game::read(row + offset, v) || v == 0 || v > kImmune) { ++bad; continue; }
+            if (v == kImmune) ++immune;
+            else values.push_back(v);
+        }
+        std::uint16_t median{100};
+        if (values.size() >= 5) {
+            std::nth_element(values.begin(), values.begin() + values.size() / 2, values.end());
+            median = values[values.size() / 2];
+        }
+        // The column must hold resistances (1-999, some immune) in this game version.
+        const bool ok = bad * 5 <= enemies.size() && immune * 100 >= enemies.size() * 3 &&
+            median >= 20 && median <= 800;
+        wchar_t message[200]{};
+        swprintf_s(message, L"Enemy immunities: +0x%zX immune %zu, other %zu, invalid %zu of %zu, median %u%s.",
+            offset, immune, values.size(), bad, enemies.size(), median, ok ? L"" : L" -> skipped");
+        log(message);
+        if (!ok) continue;
+        state.columns.push_back(offset);
+        state.medians.push_back(median);
+    }
+}
+
+void sync_immunity() noexcept {
+    auto& state = g_immunity;
+    if (state.attempted) return;
+    if (!state.ready) {
+        game::ParamTable table;
+        if (!game::find_param(g_statics, L"NpcParam", 0x2E0, table, g_log)) {
+            if (table.file) state.attempted = true;
+            return;
+        }
+        state.table = std::move(table);
+        try {
+            find_resist_columns();
+        } catch (...) {
+            state.columns.clear();
+        }
+        std::wstring list;
+        for (std::size_t k = 0; k < state.columns.size(); ++k) {
+            wchar_t item[32]{};
+            swprintf_s(item, L" +0x%zX(median %u)", state.columns[k], state.medians[k]);
+            list += item;
+        }
+        wchar_t message[400]{};
+        swprintf_s(message, L"Enemy immunities: %zu NpcParam resistance columns:%s.", state.columns.size(),
+            list.c_str());
+        log(message);
+        // Seven columns are expected; fewer than four means another layout.
+        if (state.columns.size() < 4) {
+            log(L"Enemy immunities: columns not recognised; option disabled.");
+            state.columns.clear();
+            state.attempted = true;
+            return;
+        }
+        try {
+            for (const auto row : state.table.rows)
+                for (std::size_t k = 0; k < state.columns.size(); ++k) {
+                    std::uint16_t v{};
+                    if (game::read(row + state.columns[k], v) && v == kImmune)
+                        state.immune_cells.push_back({row + state.columns[k], k});
+                }
+        } catch (...) {
+            state.attempted = true;
+            return;
+        }
+        wchar_t cells[120]{};
+        swprintf_s(cells, L"Enemy immunities: %zu immune values found.", state.immune_cells.size());
+        log(cells);
+        state.ready = true;
+    }
+    const bool want = value_of(enemies_no_immunity) != 0;
+    if (want == state.applied) return;
+    // Only the cells that were 999 when the table loaded are touched.
+    for (const auto& [address, column] : state.immune_cells)
+        game::write<std::uint16_t>(address, want ? state.medians[column] : kImmune);
+    state.applied = want;
+}
+
+// Flask healing: the flask levels share one goods row and differ only in the
+// SpEffect they apply, one per level (+0 to +12). Found by scanning 2.7.1.0:
+// crimson 501000-501012 and 501075-501087 restore HP at +0x2F8 (-250 at +0
+// to -810 at +12; negative heals), cerulean 501050-501062 restores FP at
+// +0x300 (-80 to -220). A row is only touched while it still holds a heal.
+struct FlaskFamily { Id id; std::int32_t first; std::int32_t last; std::size_t offset; };
+constexpr FlaskFamily kFlaskFamilies[]{
+    {flask_hp, 501000, 501012, 0x2F8}, {flask_hp, 501075, 501087, 0x2F8}, {flask_fp, 501050, 501062, 0x300},
+};
+
+struct FlaskState {
+    bool attempted{};
+    bool ready{};
+    std::vector<std::uintptr_t> cells[std::size(kFlaskFamilies)]{};
+    std::vector<std::int32_t> original[std::size(kFlaskFamilies)]{};
+    int applied_percent[std::size(kFlaskFamilies)]{100, 100, 100};
+};
+
+FlaskState g_flasks{};
+
+void sync_flasks() noexcept {
+    auto& state = g_flasks;
+    if (state.attempted) return;
+    if (!state.ready) {
+        game::ParamTable table;
+        if (!game::find_param(g_statics, L"SpEffectParam", 0x390, table, g_log)) {
+            if (table.file) state.attempted = true;
+            return;
+        }
+        try {
+            const EffectIndex index = index_rows(table);
+            std::size_t found{};
+            for (std::size_t f = 0; f < std::size(kFlaskFamilies); ++f) {
+                const auto& family = kFlaskFamilies[f];
+                for (std::int32_t id = family.first; id <= family.last; ++id) {
+                    const auto row = effect_row(index, id);
+                    std::int32_t value{};
+                    if (!row || !game::read(row + family.offset, value) || value >= 0) continue;
+                    state.cells[f].push_back(row + family.offset);
+                    state.original[f].push_back(value);
+                    ++found;
+                }
+            }
+            wchar_t message[120]{};
+            swprintf_s(message, L"Flask healing: %zu of 39 flask levels found.", found);
+            log(message);
+        } catch (...) {
+            state.attempted = true;
+            return;
+        }
+        state.ready = true;
+    }
+    for (std::size_t f = 0; f < std::size(kFlaskFamilies); ++f) {
+        const int percent = value_of(kFlaskFamilies[f].id);
+        if (percent == state.applied_percent[f]) continue;
+        for (std::size_t k = 0; k < state.cells[f].size(); ++k)
+            game::write<std::int32_t>(state.cells[f][k],
+                static_cast<std::int32_t>(static_cast<std::int64_t>(state.original[f][k]) * percent / 100));
+        state.applied_percent[f] = percent;
+    }
+}
+
+// Crafting and upgrades without materials. Both name a material set, a row of
+// EquipMtrlSetParam (row 0x34): materialId01-06 s32 +0x0..+0x14 and
+// itemNum01-06 s8 +0x20..+0x25. The game marks an unused slot with id -1 and
+// count -1, so each option empties every slot of the sets it owns.
+// - Crafting: ShopLineupParam_Recipe.mtrlId (s32 +0x8). 2.7.1.0: 187 sets,
+//   664 of their 1122 slots already empty; one recipe has no set (mtrlId -1).
+// - Weapon upgrades: EquipParamWeapon.materialSetId (s32 +0x5C, 0 or 2200
+//   somber; -1 cannot be upgraded) plus ReinforceParamWeapon.materialSetId
+//   (u8 +0x56) of row reinforceTypeId (s16 +0xDA) + level; the set of level N
+//   holds the materials to reach +N (2.7.1.0: 1-25 and 2201-2210).
+// - Spirit ash upgrades: EquipParamGoods.reinforceMaterialId (s32 +0x88;
+//   2.7.1.0: 10000-10009 and 10100-10109, grave and ghost glovewort).
+// A set named by a shop trade, by armour or by the other group is left alone,
+// so the two options never write the same row (no overlap in 2.7.1.0).
+struct MaterialGroup {
+    Id id;
+    const wchar_t* name;
+    bool ready{};
+    std::vector<std::uintptr_t> rows{};
+    std::vector<std::int32_t> ids{};    // 6 per row
+    std::vector<std::int8_t> counts{};  // 6 per row
+    bool applied{};
+};
+
+MaterialGroup g_craft{craft_free, L"Crafting"};
+MaterialGroup g_upgrade{upgrade_free, L"Upgrades"};
+bool g_materials_attempted{};
+constexpr std::size_t kMaterialSlots = 6;
+constexpr std::int32_t kMaxReinforceLevel = 25;
+
+// Ids found at +offset of every row of a table (set ids above 0 only).
+std::vector<std::int32_t> referenced_ids(const game::ParamTable& table, std::size_t offset) {
+    std::vector<std::int32_t> ids;
+    for (const auto row : table.rows) {
+        std::int32_t id{};
+        if (game::read(row + offset, id) && id > 0) ids.push_back(id);
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+std::vector<std::int32_t> upgrade_sets(const game::ParamTable& weapons, const game::ParamTable& reinforce,
+    const game::ParamTable& goods) {
+    const EffectIndex levels = index_rows(reinforce);
+    std::vector<std::int32_t> sets = referenced_ids(goods, 0x88);
+    for (const auto row : weapons.rows) {
+        std::int32_t base{};
+        std::int16_t type{};
+        if (!game::read(row + 0x5C, base) || base < 0 || !game::read(row + 0xDA, type) || type < 0) continue;
+        for (std::int32_t level = 1; level <= kMaxReinforceLevel; ++level) {
+            const auto level_row = effect_row(levels, type + level);
+            std::uint8_t offset{};
+            if (level_row && game::read(level_row + 0x56, offset)) sets.push_back(base + offset);
+        }
+    }
+    std::sort(sets.begin(), sets.end());
+    sets.erase(std::unique(sets.begin(), sets.end()), sets.end());
+    return sets;
+}
+
+// Fills a group with the rows of `wanted` that no other user names.
+void collect_group(MaterialGroup& group, const std::vector<std::int32_t>& wanted,
+    const std::vector<std::int32_t>& excluded, const EffectIndex& sets) {
+    std::size_t skipped{}, odd{}, absent{}, filled{};
+    for (const std::int32_t id : wanted) {
+        if (std::binary_search(excluded.begin(), excluded.end(), id)) { ++skipped; continue; }
+        const auto row = effect_row(sets, id);
+        if (!row) { ++absent; continue; }  // e.g. the level after the last one
+        std::int32_t ids[kMaterialSlots]{};
+        std::int8_t counts[kMaterialSlots]{};
+        bool plausible = true;
+        std::size_t used{};
+        for (std::size_t k = 0; k < kMaterialSlots; ++k) {
+            game::read(row + k * 4, ids[k]);
+            game::read(row + 0x20 + k, counts[k]);
+            // A slot is either empty (-1 / -1) or an item with a count of 1-99.
+            if (ids[k] == -1 ? counts[k] != -1 : (ids[k] <= 0 || counts[k] < 1 || counts[k] > 99))
+                plausible = false;
+            if (ids[k] != -1) ++used;
+        }
+        if (!plausible) { ++odd; continue; }
+        if (!used) continue;  // already free
+        filled += used;
+        group.rows.push_back(row);
+        group.ids.insert(group.ids.end(), ids, ids + kMaterialSlots);
+        group.counts.insert(group.counts.end(), counts, counts + kMaterialSlots);
+    }
+    wchar_t message[200]{};
+    swprintf_s(message, L"%s: %zu of %zu material sets (%zu materials), %zu shared, %zu absent, %zu unexpected.",
+        group.name, group.rows.size(), wanted.size(), filled, skipped, absent, odd);
+    log(message);
+    // More than a few unexpected sets means another layout.
+    if (group.rows.empty() || odd > wanted.size() / 10) {
+        swprintf_s(message, L"%s: material sets not recognised; option disabled.", group.name);
+        log(message);
+        group.rows.clear();
+        return;
+    }
+    group.ready = true;
+}
+
+void apply_group(MaterialGroup& group) noexcept {
+    if (!group.ready) return;
+    const bool want = value_of(group.id) != 0;
+    if (want == group.applied) return;
+    for (std::size_t r = 0; r < group.rows.size(); ++r)
+        for (std::size_t k = 0; k < kMaterialSlots; ++k) {
+            game::write<std::int32_t>(group.rows[r] + k * 4, want ? -1 : group.ids[r * kMaterialSlots + k]);
+            game::write<std::int8_t>(group.rows[r] + 0x20 + k,
+                want ? std::int8_t{-1} : group.counts[r * kMaterialSlots + k]);
+        }
+    group.applied = want;
+    wchar_t message[120]{};
+    swprintf_s(message, L"%s: materials %s on %zu sets.", group.name, want ? L"removed" : L"restored",
+        group.rows.size());
+    log(message);
+}
+
+void sync_materials() noexcept {
+    if (!g_materials_attempted) {
+        constexpr struct { const wchar_t* name; std::size_t size; } kTables[]{
+            {L"EquipMtrlSetParam", 0x34}, {L"ShopLineupParam_Recipe", 0x34}, {L"ShopLineupParam", 0x34},
+            {L"EquipParamWeapon", 0x298}, {L"ReinforceParamWeapon", 0x80}, {L"EquipParamGoods", 0xB0},
+            {L"EquipParamProtector", 0x1A0}};
+        game::ParamTable tables[std::size(kTables)];
+        for (std::size_t t = 0; t < std::size(kTables); ++t) {
+            if (game::find_param(g_statics, kTables[t].name, kTables[t].size, tables[t], g_log)) continue;
+            if (!tables[t].file) return;  // not loaded yet: retry
+            log(L"Crafting / upgrades: a material table has another layout; options disabled.");
+            g_materials_attempted = true;
+            return;
+        }
+        g_materials_attempted = true;
+        try {
+            const auto& [sets, recipes, shops, weapons, reinforce, goods, armour] = tables;
+            const auto craft = referenced_ids(recipes, 0x8);
+            const auto upgrade = upgrade_sets(weapons, reinforce, goods);
+            auto others = referenced_ids(shops, 0x8);
+            const auto armour_sets = referenced_ids(armour, 0x34);
+            others.insert(others.end(), armour_sets.begin(), armour_sets.end());
+            auto not_craft = others, not_upgrade = others;
+            not_craft.insert(not_craft.end(), upgrade.begin(), upgrade.end());
+            not_upgrade.insert(not_upgrade.end(), craft.begin(), craft.end());
+            std::sort(not_craft.begin(), not_craft.end());
+            std::sort(not_upgrade.begin(), not_upgrade.end());
+            const EffectIndex index = index_rows(sets);
+            collect_group(g_craft, craft, not_craft, index);
+            collect_group(g_upgrade, upgrade, not_upgrade, index);
+        } catch (...) {
+            g_craft = MaterialGroup{craft_free, L"Crafting"};
+            g_upgrade = MaterialGroup{upgrade_free, L"Upgrades"};
+            return;
+        }
+    }
+    apply_group(g_craft);
+    apply_group(g_upgrade);
+}
+
+// Hide helmet: head pieces (EquipParamProtector, row 0x1A0, headEquip bit 1
+// of +0xDC) take the looks of the bare head, row 10000: equipModelId u16
+// +0xA4 (0 = no helmet), equipModelGender u8 +0xD5, useFaceScale (bit 5 of
+// +0xDC) and invisibleFlag_SexVer00-95 u8 +0x132..+0x191 (face and hair parts
+// a helmet hides). Defence, weight and effects are other fields and keep
+// their values. Only pieces with a head model (equipModelCategory u8 +0xD4
+// = 5, like the bare head) are changed; the 11 head rows of category 2 / 6
+// in 2.7.1.0 are full-body outfits. The game reads these on equip or load.
+constexpr std::int32_t kBareHeadId = 10000;
+constexpr std::uint8_t kHeadModelCategory = 5;
+constexpr std::size_t kInvisibleOffset = 0x132;
+constexpr std::size_t kInvisibleCount = 0x60;
+constexpr std::size_t kHelmetBytes = kInvisibleCount + 4;  // flags, model (2), gender, invisible flags
+
+struct HelmetState {
+    bool attempted{};
+    bool ready{};
+    std::vector<std::uintptr_t> rows{};
+    std::vector<std::uint8_t> original{};  // kHelmetBytes per row
+    std::uint8_t bare[kHelmetBytes]{};
+    bool applied{};
+};
+
+HelmetState g_helmet{};
+
+void read_helmet(std::uintptr_t row, std::uint8_t* out) noexcept {
+    std::uint16_t model{};
+    game::read(row + 0xDC, out[0]);
+    game::read(row + 0xA4, model);
+    std::memcpy(out + 1, &model, sizeof(model));
+    game::read(row + 0xD5, out[3]);
+    for (std::size_t k = 0; k < kInvisibleCount; ++k) game::read(row + kInvisibleOffset + k, out[4 + k]);
+}
+
+void write_helmet(std::uintptr_t row, const std::uint8_t* looks, std::uint8_t flags) noexcept {
+    std::uint16_t model{};
+    std::memcpy(&model, looks + 1, sizeof(model));
+    game::write<std::uint8_t>(row + 0xDC, flags);
+    game::write<std::uint16_t>(row + 0xA4, model);
+    game::write<std::uint8_t>(row + 0xD5, looks[3]);
+    for (std::size_t k = 0; k < kInvisibleCount; ++k)
+        game::write<std::uint8_t>(row + kInvisibleOffset + k, looks[4 + k]);
+}
+
+void sync_helmet() noexcept {
+    auto& state = g_helmet;
+    if (state.attempted) return;
+    if (!state.ready) {
+        game::ParamTable table;
+        if (!game::find_param(g_statics, L"EquipParamProtector", 0x1A0, table, g_log)) {
+            if (table.file) state.attempted = true;
+            return;
+        }
+        try {
+            const EffectIndex index = index_rows(table);
+            const auto bare = effect_row(index, kBareHeadId);
+            std::uint8_t category{};
+            if (bare && game::read(bare + 0xD4, category)) read_helmet(bare, state.bare);
+            std::uint16_t bare_model{};
+            std::memcpy(&bare_model, state.bare + 1, sizeof(bare_model));
+            if (category != kHeadModelCategory || !(state.bare[0] & 0x2) || bare_model != 0) {
+                log(L"Hide helmet: bare head row not recognised; option disabled.");
+                state.attempted = true;
+                return;
+            }
+            std::size_t outfits{};
+            for (const auto& entry : index) {
+                const auto row = entry.second;
+                std::uint8_t flags{}, model_category{};
+                if (row == bare || !game::read(row + 0xDC, flags) || !(flags & 0x2)) continue;
+                game::read(row + 0xD4, model_category);
+                if (model_category != kHeadModelCategory) { ++outfits; continue; }
+                state.rows.push_back(row);
+                const std::size_t at = state.original.size();
+                state.original.resize(at + kHelmetBytes);
+                read_helmet(row, state.original.data() + at);
+            }
+            wchar_t message[160]{};
+            swprintf_s(message, L"Hide helmet: %zu head pieces, %zu full-body outfits left alone.",
+                state.rows.size(), outfits);
+            log(message);
+            if (state.rows.empty()) {
+                state.attempted = true;
+                return;
+            }
+        } catch (...) {
+            state.rows.clear();
+            state.attempted = true;
+            return;
+        }
+        state.ready = true;
+    }
+    const bool want = value_of(hide_helmet) != 0;
+    if (want == state.applied) return;
+    for (std::size_t r = 0; r < state.rows.size(); ++r) {
+        const std::uint8_t* original = state.original.data() + r * kHelmetBytes;
+        // Only the useFaceScale bit of the flags byte changes.
+        const auto flags = static_cast<std::uint8_t>((original[0] & ~0x20) | (state.bare[0] & 0x20));
+        write_helmet(state.rows[r], want ? state.bare : original, want ? flags : original[0]);
+    }
+    state.applied = want;
+    wchar_t message[120]{};
+    swprintf_s(message, L"Hide helmet: %s on %zu head pieces.", want ? L"bare head looks" : L"restored",
+        state.rows.size());
+    log(message);
+}
+
+bool all_params_ready() noexcept {
+    for (const auto& state : g_param_states)
+        if (!state.ready && !state.attempted) return false;
+    return (g_loot.ready || g_loot.attempted) && (g_travel.ready || g_travel.attempted) &&
+        (g_buffs.ready || g_buffs.attempted) && (g_buddy.ready || g_buddy.attempted) &&
+        (g_weapon_effects.ready || g_weapon_effects.attempted) && (g_immunity.ready || g_immunity.attempted) &&
+        (g_flasks.ready || g_flasks.attempted) && g_materials_attempted &&
+        (g_helmet.ready || g_helmet.attempted);
+}
+
+DWORD WINAPI param_worker(void*) noexcept {
+    for (;;) {
+        WaitForSingleObject(g_param_event, all_params_ready() ? INFINITE : 2000);
+        // First, so it classifies SpEffects before any buildup slider rescales them.
+        sync_weapon_effects();
+        sync_params();
+        sync_loot();
+        sync_travel();
+        sync_buffs();
+        sync_buddy();
+        sync_immunity();
+        sync_flasks();
+        sync_materials();
+        sync_helmet();
+    }
+}
+
+// Animation-speed categories, matched on the animation id without its
+// weapon-type prefix (id % 1000000). Ranges can be tuned in [VanillaAnimations].
+struct AnimRange { int first; int last; };
+constexpr std::size_t kAnimCategories = 6;
+// Item use (flasks, consumables, picking up: keys 50000-59999 in 2.7.1.0) is not
+// in the generated table, so it always uses its ranges, after the table lookup.
+constexpr std::size_t kItemCategory = 5;
+std::vector<AnimRange> g_ranges[kAnimCategories];  // attack, spell, roll, move, jump, item
+constexpr Id kSpeedIds[kAnimCategories]{speed_attack, speed_spell, speed_roll, speed_move, speed_jump, speed_item};
+
+void parse_ranges(const wchar_t* key, const wchar_t* fallback, std::vector<AnimRange>& out) {
+    wchar_t text[256]{};
+    GetPrivateProfileStringW(L"VanillaAnimations", key, fallback, text,
+        static_cast<DWORD>(std::size(text)), g_config_path.c_str());
+    wchar_t* context{};
+    for (wchar_t* token = wcstok_s(text, L",", &context); token;
+         token = wcstok_s(nullptr, L",", &context)) {
+        int first{}, last{};
+        if (swscanf_s(token, L" %d - %d", &first, &last) == 2 && first <= last) out.push_back({first, last});
+        else if (swscanf_s(token, L" %d", &first) == 1) out.push_back({first, first});
+    }
+}
+
+// Table generated from chr/c0000.anibnd by tools/AnimExtractor: "<key> <category>" per
+// line, category 0-4 as in g_ranges. Sorted by key. Ranges set in the INI win over it.
+std::vector<std::pair<int, std::uint8_t>> g_anim_table;
+bool g_range_override[kAnimCategories]{};
+
+void load_anim_table() {
+    std::wstring path = g_config_path.substr(0, g_config_path.find_last_of(L"\\/") + 1);
+    path += L"NativeTweaks.animations.txt";
+    FILE* file{};
+    if (_wfopen_s(&file, path.c_str(), L"r") != 0 || !file) return;
+    char line[128]{};
+    while (fgets(line, static_cast<int>(std::size(line)), file)) {
+        int key{}, category{};
+        if (line[0] != '#' && sscanf_s(line, " %d %d", &key, &category) == 2 && category >= 0 && category < static_cast<int>(kAnimCategories))
+            g_anim_table.emplace_back(key, static_cast<std::uint8_t>(category));
+    }
+    fclose(file);
+    std::sort(g_anim_table.begin(), g_anim_table.end());
+    if (g_log) {
+        wchar_t message[160]{};
+        swprintf_s(message, L"Animation table: %zu entries.", g_anim_table.size());
+        g_log(message);
+    }
+}
+
+void load_ranges() noexcept {
+    try {
+        constexpr const wchar_t* kKeys[kAnimCategories]{L"Attack", L"Spell", L"Roll", L"Move", L"Jump", L"Item"};
+        constexpr const wchar_t* kDefaults[kAnimCategories]{
+            L"30000-39999", L"40000-49999", L"27000-27999", L"20000-26999", L"28000-28999,202000-202999",
+            L"50000-59999"};
+        load_anim_table();
+        for (std::size_t c = 0; c < kAnimCategories; ++c) {
+            parse_ranges(kKeys[c], L"", g_ranges[c]);
+            g_range_override[c] = !g_ranges[c].empty();
+            if (!g_range_override[c] && (g_anim_table.empty() || c == kItemCategory))
+                parse_ranges(kKeys[c], kDefaults[c], g_ranges[c]);
+        }
+        g_range_override[kItemCategory] = true;  // always by range (see kItemCategory)
+    } catch (...) {
+    }
+}
+
+// Returns the speed category (0-4) for an animation key, or -1.
+int anim_category(int key) noexcept {
+    for (std::size_t c = 0; c < kAnimCategories; ++c) {
+        if (c == kItemCategory) continue;  // checked last, below
+        if (!g_range_override[c] && !g_anim_table.empty()) continue;
+        for (const auto& range : g_ranges[c])
+            if (key >= range.first && key <= range.last) return static_cast<int>(c);
+    }
+    const auto it = std::lower_bound(g_anim_table.begin(), g_anim_table.end(), std::pair<int, std::uint8_t>{key, std::uint8_t{}});
+    if (it != g_anim_table.end() && it->first == key && !g_range_override[it->second]) return it->second;
+    // Item use comes after the table, so its few spell / roll keys keep their category.
+    for (const auto& range : g_ranges[kItemCategory])
+        if (key >= range.first && key <= range.last) return static_cast<int>(kItemCategory);
+    return -1;
+}
+
+// Animation ids of a category for the menu help, merged into ranges of whole
+// thousands ("30000-39999, 45000-48999"). Long lists are cut with an ellipsis.
+std::wstring describe_ids(std::size_t category) {
+    std::vector<AnimRange> blocks;
+    const auto add = [&](int first, int last) {
+        for (int b = first / 1000; b <= last / 1000; ++b)
+            if (blocks.empty() || blocks.back().last < b) blocks.push_back({b, b});
+    };
+    if (g_range_override[category] || g_anim_table.empty()) {
+        for (const auto& range : g_ranges[category]) add(range.first, range.last);
+    } else {
+        for (const auto& [key, c] : g_anim_table)
+            if (c == category) add(key, key);
+    }
+    std::sort(blocks.begin(), blocks.end(), [](const AnimRange& a, const AnimRange& b) { return a.first < b.first; });
+    std::wstring text;
+    for (std::size_t i = 0; i < blocks.size();) {
+        std::size_t j = i;
+        while (j + 1 < blocks.size() && blocks[j + 1].first == blocks[j].last + 1) ++j;
+        wchar_t part[32]{};
+        swprintf_s(part, L"%ls%d-%d", text.empty() ? L"" : L", ", blocks[i].first * 1000, blocks[j].last * 1000 + 999);
+        if (text.size() + wcslen(part) > 120) {
+            text += L", ...";
+            break;
+        }
+        text += part;
+        i = j + 1;
+    }
+    return text;
+}
+
+bool speed_active() noexcept {
+    if (value_of(speed_global) != 100) return true;
+    for (const Id id : kSpeedIds)
+        if (value_of(id) != 100) return true;
+    return false;
+}
+
+DWORD WINAPI speed_worker(void*) noexcept {
+    bool touched{};
+    for (;;) {
+        // 2 ms stays below one frame even at 360 FPS while halving the wakeups.
+        Sleep(2);
+        const bool active = speed_active();
+        if (!active && !touched) {
+            idle_wait();
+            continue;
+        }
+        const auto speed_address = game::player_anim_speed(g_statics);
+        if (!speed_address) {
+            Sleep(50);  // no player (menus, loading screens): poll slowly
+            continue;
+        }
+        if (!active) {
+            game::write(speed_address, 1.0f);
+            touched = false;
+            continue;
+        }
+        float percent = static_cast<float>(value_of(speed_global));
+        // The animation id is only needed when a per-action slider is set.
+        bool per_action{};
+        for (const Id id : kSpeedIds) per_action |= value_of(id) != 100;
+        if (per_action) {
+            std::int32_t anim{-1};
+            if (const auto anim_address = game::player_anim_id(g_statics)) game::read(anim_address, anim);
+            if (const int c = anim >= 0 ? anim_category(anim % 1000000) : -1; c >= 0)
+                percent = percent * value_of(kSpeedIds[c]) / 100.0f;
+        }
+        const float target = percent / 100.0f;
+        float current{};
+        if (game::read(speed_address, current) && current != target) game::write(speed_address, target);
+        touched = true;
+    }
+}
+
+// Every loaded character except the player gets the enemy speed. The game
+// resets the field on some animations, so it is reasserted every 50 ms.
+struct EnemySpeedPass { std::uintptr_t player; std::uintptr_t torrent_speed; float target; };
+
+void set_enemy_speed(std::uintptr_t chr, std::uintptr_t speed, void* context) noexcept {
+    const auto* pass = static_cast<const EnemySpeedPass*>(context);
+    if (chr == pass->player || speed == pass->torrent_speed) return;
+    float current{};
+    if (game::read(speed, current) && current != pass->target) game::write(speed, pass->target);
+}
+
+// Active Torrent's animation speed (practice tool layout, 2.7.1.0): the byte at
+// [[PlayerIns+0x190]+0]+0x7F names the WorldChrMan group holding the player's
+// Torrent; the static Torrent slot at +0x1CC90 is the fallback. Faster
+// animations also move Torrent faster, as with the player.
+// Returns the address that holds the active Torrent's ChrIns pointer, so its
+// modules are reached with game::chain(holder, {kModules, ...}).
+// The group byte reads 255 in 2.7.1.0 and the static slot only holds Torrent
+// for a few seconds after summoning it (r123 log), so enemy_speed_worker
+// remembers the instance it saw there while it stays loaded.
+// How Torrent was found, for the diagnostic log.
+struct TorrentProbe {
+    int source{};  // 0 not found, 1 player's group, 2 static fallback slot, 3 remembered instance
+    bool group_matched{};  // the group exists but its holder failed the check
+    std::uint8_t group{};
+    std::int32_t count{-1};
+    std::uintptr_t slot_chr{};  // what the static slot held (0 = empty)
+};
+
+std::uintptr_t torrent_holder(TorrentProbe* probe = nullptr) noexcept {
+    TorrentProbe local{};
+    TorrentProbe& p = probe ? *probe : local;
+    p = {};
+    const auto base = g_statics.world_chr_man;
+    const auto plausible = [](std::uintptr_t holder) noexcept {
+        float value{};
+        const auto speed = holder ? game::chain(holder, {game::kModules, 0x28, 0x17C8}) : 0;
+        return speed && game::read(speed, value) && value >= 0.01f && value <= 100.0f;
+    };
+    const auto group_at = game::chain(base, {game::kPlayerIns, game::kModules, 0, 0x7F});
+    const auto count_at = game::chain(base, {0x10ED8});
+    if (group_at && count_at && game::read(group_at, p.group) && game::read(count_at, p.count) &&
+        p.count >= 0 && p.count <= 0x1000) {
+        for (std::int32_t i = 0; i < p.count; ++i) {
+            const std::ptrdiff_t slot = 0x10DC8 + static_cast<std::ptrdiff_t>(i) * 8;
+            std::uint8_t id{};
+            const auto id_at = game::chain(base, {slot, 0x08, 0x0C});
+            if (!id_at || !game::read(id_at, id) || id != p.group) continue;
+            p.group_matched = true;
+            const auto holder = game::chain(base, {slot, 0x08, 0x28});
+            if (plausible(holder)) {
+                p.source = 1;
+                return holder;
+            }
+            break;
+        }
+    }
+    const auto fallback = game::chain(base, {0x1CC90, 0x18, 0});
+    if (fallback) game::read(fallback, p.slot_chr);
+    if (!plausible(fallback)) return 0;
+    p.source = 2;
+    return fallback;
+}
+
+std::uintptr_t torrent_speed_address(TorrentProbe* probe = nullptr, std::uintptr_t* chr = nullptr) noexcept {
+    const auto holder = torrent_holder(probe);
+    if (chr) {
+        *chr = 0;
+        if (holder) game::read(holder, *chr);
+    }
+    return holder ? game::chain(holder, {game::kModules, 0x28, 0x17C8}) : 0;
+}
+
+// Finds a remembered character in the loaded-character list (its speed field,
+// or 0 once it has been unloaded).
+struct ChrLookup { std::uintptr_t chr; std::uintptr_t speed; };
+
+void find_chr(std::uintptr_t chr, std::uintptr_t speed, void* context) noexcept {
+    auto* lookup = static_cast<ChrLookup*>(context);
+    if (chr == lookup->chr) lookup->speed = speed;
+}
+
+// Diagnostic log for Torrent speed: how Torrent was found, slow applies
+// (250 ms or more after the change) and how often the game resets the value.
+struct TorrentSpeedLog {
+    int last_percent{100};
+    DWORD changed_at{};
+    bool pending{};  // option changed, value not yet confirmed on Torrent
+    std::uintptr_t last_address{};
+    int last_source{-1};
+    int resets{};
+    DWORD window_start{};
+
+    void option(int percent) noexcept {
+        if (percent == last_percent) return;
+        last_percent = percent;
+        changed_at = GetTickCount();
+        pending = true;
+    }
+
+    void located(std::uintptr_t address, const TorrentProbe& probe) noexcept {
+        if (address == last_address && probe.source == last_source) return;
+        wchar_t message[200]{};
+        const wchar_t* slot = probe.slot_chr ? L"holds a character" : L"empty";
+        if (!address) {
+            swprintf_s(message, L"Torrent speed: Torrent not found (group %u, %d groups, group %ls, slot %ls).",
+                probe.group, probe.count, probe.group_matched ? L"matched but implausible" : L"not matched", slot);
+        } else {
+            const wchar_t* via = probe.source == 1 ? L"player's group"
+                : probe.source == 2 ? L"static fallback slot" : L"remembered instance (still loaded)";
+            swprintf_s(message, L"Torrent speed: Torrent found via %ls (group %u, %d groups, slot %ls)%ls.", via,
+                probe.group, probe.count, slot, last_address && address != last_address ? L", new instance" : L"");
+        }
+        log(message);
+        last_address = address;
+        last_source = probe.source;
+    }
+
+    void written(float before, float target, bool wrote) noexcept {
+        const DWORD now = GetTickCount();
+        if (pending) {
+            pending = false;
+            if (now - changed_at < 250) return;
+            wchar_t message[160]{};
+            swprintf_s(message, L"Torrent speed: %.2f on Torrent %lu ms after the change (was %.2f).", target,
+                now - changed_at, before);
+            log(message);
+        } else if (wrote) {
+            ++resets;
+        }
+        if (!window_start) window_start = now;
+        if (now - window_start >= 10000) {
+            if (resets) {
+                wchar_t message[160]{};
+                swprintf_s(message, L"Torrent speed: the game reset the value %d time(s) in %lu ms.", resets,
+                    now - window_start);
+                log(message);
+            }
+            resets = 0;
+            window_start = now;
+        }
+    }
+};
+
+DWORD WINAPI enemy_speed_worker(void*) noexcept {
+    std::ptrdiff_t vector_offset{};
+    DWORD next_scan = GetTickCount();
+    bool touched{}, torrent_touched{};
+    std::uintptr_t torrent_chr{};  // last Torrent seen in its slot
+    TorrentSpeedLog torrent_log{};
+    const auto chr_vector = [&]() noexcept {
+        if (!vector_offset && static_cast<LONG>(GetTickCount() - next_scan) >= 0) {
+            next_scan = GetTickCount() + 2000;
+            vector_offset = game::find_chr_vector(g_statics, g_log);
+        }
+        return vector_offset;
+    };
+    for (;;) {
+        Sleep(50);
+        const int percent = value_of(enemy_speed);
+        const int torrent_percent = value_of(torrent_speed);
+        torrent_log.option(torrent_percent);
+        if (percent == 100 && !touched && torrent_percent == 100 && !torrent_touched) {
+            idle_wait();
+            continue;
+        }
+        std::uintptr_t manager{};
+        EnemySpeedPass pass{0, 0, percent / 100.0f};
+        if (!game::read(g_statics.world_chr_man, manager) || !manager ||
+            !game::read(manager + game::kPlayerIns, pass.player)) continue;
+
+        // Torrent keeps its own speed, so the enemy pass skips it.
+        TorrentProbe probe{};
+        std::uintptr_t slot_chr{};
+        pass.torrent_speed = torrent_speed_address(&probe, &slot_chr);
+        if (pass.torrent_speed) {
+            torrent_chr = slot_chr;
+        } else if (torrent_chr && chr_vector()) {
+            ChrLookup lookup{torrent_chr, 0};
+            if (game::for_each_chr_speed(g_statics, vector_offset, &find_chr, &lookup)) {
+                pass.torrent_speed = lookup.speed;
+                if (lookup.speed) probe.source = 3;
+                else torrent_chr = 0;  // unloaded: wait for the next summon
+            }
+        }
+        const bool torrent_active = torrent_percent != 100 || torrent_touched;
+        if (torrent_active) torrent_log.located(pass.torrent_speed, probe);
+        if (pass.torrent_speed && torrent_active) {
+            const float target = torrent_percent / 100.0f;
+            float current{};
+            if (game::read(pass.torrent_speed, current)) {
+                const bool write = current != target;
+                if (write) game::write(pass.torrent_speed, target);
+                torrent_log.written(current, target, write);
+            }
+            torrent_touched = torrent_percent != 100;
+        }
+
+        if (percent == 100 && !touched) continue;
+        if (!chr_vector()) continue;
+        if (game::for_each_chr_speed(g_statics, vector_offset, &set_enemy_speed, &pass))
+            touched = percent != 100;
+    }
+}
+
+// Fall damage and fall death are both decided from the fall timer, so keeping
+// it at zero makes every landing a short hop. A fast poll keeps the timer far
+// below the lethal threshold between frames. Lethal landings can still kill at
+// full HP (r63), so No Dead covers each fall and goes back to the user's choice
+// when it ends. The fall hook blocks the landing damage itself.
+DWORD WINAPI fall_worker(void*) noexcept {
+    std::uintptr_t last_timer{};
+    bool falling{};
+    int quiet_polls{};
+    std::int32_t hp_start{};
+    for (;;) {
+        Sleep(5);
+        const bool protect = value_of(no_fall_damage) != 0;
+        const bool torrent = protect;  // one option covers you and Torrent
+        if (!protect && !torrent && !falling) {
+            if (g_fall) {
+                g_fall->player_on = 0;
+                g_fall->torrent_on = 0;
+            }
+            idle_wait();
+            continue;
+        }
+        const auto timer = game::player_fall_timer(g_statics);
+        if (timer != last_timer) {
+            last_timer = timer;
+            if (g_fall && !timer) {
+                g_fall->player_fall_module = 0;
+                g_fall->torrent_on = 0;  // never match "previous call" against a missing module
+            }
+            // A fall cut short (abyss, reload) never reaches its end below.
+            if (falling) apply_flag(no_death);
+            falling = false;
+        }
+        if (!timer) {
+            Sleep(45);  // no player (menus, loading screens): poll slowly
+            continue;
+        }
+        float seconds{};
+        if (!game::read(timer, seconds)) continue;
+        std::int32_t hp{};
+        const auto points = game::player_points(g_statics);
+        if (points) game::read(points, hp);
+
+        if (seconds > 0.0f) {
+            if (!falling) {
+                falling = true;
+                hp_start = hp;
+            }
+            quiet_polls = 0;
+        } else if (falling && ++quiet_polls >= 60) {  // 300 ms without a non-zero timer
+            falling = false;
+            if (!g_fall && protect && points && hp > 0 && hp < hp_start) game::write(points, hp_start);
+            apply_flag(no_death);
+        }
+        if (protect && seconds != 0.0f) game::write(timer, 0.0f);
+        if (protect && falling && g_statics.chr_dbg_flags)
+            game::write<std::uint8_t>(g_statics.chr_dbg_flags + 0x1, 1);
+        if (g_fall) {
+            // The hook compares rcx with the fall module, which holds the timer at +0x18.
+            g_fall->player_fall_module = timer - 0x18;
+            g_fall->player_on = protect ? 1u : 0u;
+            g_fall->torrent_on = torrent ? 1u : 0u;
+            continue;
+        }
+        // Without the hook, the HP is given back on the next poll.
+        if (protect && falling && points && hp > 0 && hp < hp_start) game::write(points, hp_start);
+    }
+}
+
+// Regeneration adds a share of the current maximum every 100 ms.
+DWORD WINAPI regen_worker(void*) noexcept {
+    float carry[3]{};
+    constexpr std::ptrdiff_t kCurrent[3]{0x0, 0x10, 0x1C};
+    constexpr std::ptrdiff_t kMaximum[3]{0x4, 0x14, 0x20};
+    for (;;) {
+        Sleep(100);
+        const int rates[3]{value_of(hp_regen), value_of(fp_regen), value_of(stamina_regen)};
+        // Free skills (cost 0%): the game only runs a skill's full version with
+        // FP above 0, so the bar is held at 1 at least (too little for spells).
+        const bool free_skills = value_of(skill_fp_cost) == 0;
+        if (!rates[0] && !rates[1] && !rates[2] && !free_skills) {
+            idle_wait();
+            continue;
+        }
+        const auto points = game::player_points(g_statics);
+        if (!points) continue;
+        std::int32_t hp{};
+        if (!game::read(points, hp) || hp <= 0) continue;  // never revive a dead player
+        if (free_skills) {
+            std::int32_t fp{}, fp_max{};
+            if (game::read(points + 0x10, fp) && game::read(points + 0x14, fp_max) && fp_max > 0 && fp < 1)
+                game::write<std::int32_t>(points + 0x10, 1);
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (!rates[i]) continue;
+            std::int32_t current{}, maximum{};
+            if (!game::read(points + kCurrent[i], current) || !game::read(points + kMaximum[i], maximum)) continue;
+            // A drain never kills: health stops at 1, FP and stamina at 0.
+            const std::int32_t floor = i == 0 ? 1 : 0;
+            if (maximum <= 0 || maximum > 100000 ||
+                (rates[i] > 0 ? current >= maximum : current <= floor)) {
+                carry[i] = 0;
+                continue;
+            }
+            carry[i] += maximum * rates[i] / 1000.0f;
+            const int add = static_cast<int>(carry[i]);
+            if (add == 0) continue;
+            carry[i] -= add;
+            game::write(points + kCurrent[i], std::clamp(current + add, floor, maximum));
+        }
+    }
+}
+
+// Status immunity holds the player's seven buildup values at their resting
+// value, captured when the option turns on or a new character loads, so it
+// works whichever way the game counts.
+DWORD WINAPI status_worker(void*) noexcept {
+    std::uintptr_t held_at{};
+    std::int32_t rest[7]{};
+    for (;;) {
+        Sleep(10);
+        if (!value_of(status_immunity)) {
+            held_at = 0;
+            idle_wait();
+            continue;
+        }
+        const auto resist = game::player_resist(g_statics);
+        if (!resist) {
+            held_at = 0;
+            Sleep(190);
+            continue;
+        }
+        std::int32_t now[7]{};
+        if (!game::safe_read(resist, now, sizeof(now))) continue;
+        if (held_at != resist) {
+            held_at = resist;
+            std::memcpy(rest, now, sizeof(rest));
+            wchar_t message[160]{};
+            swprintf_s(message, L"Status immunity: holding %d %d %d %d %d %d %d.",
+                rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6]);
+            log(message);
+        }
+        for (int i = 0; i < 7; ++i)
+            if (now[i] != rest[i]) game::write(resist + i * 4, rest[i]);
+    }
+}
+
+// Finds an FD4Singleton once reflection data is ready (about 15 s after start).
+std::uintptr_t wait_for_singleton(const char* name) noexcept {
+    Sleep(15000);
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        if (const auto slot = game::find_singleton(name, attempt == 0 ? g_log : nullptr)) return slot;
+        Sleep(2000);
+    }
+    return 0;
+}
+
+// World clock (WorldAreaTime, fromsoftware-rs layout): clock at +0x0, target
+// hour/minute/second at +0x28/+0x2C/+0x30 (the game moves the clock there, as
+// when resting), time passage multiplier at +0x38.
+DWORD WINAPI time_worker(void*) noexcept {
+    const std::uintptr_t slot = wait_for_singleton("WorldAreaTime");
+    if (!slot) {
+        log(L"Time of day: WorldAreaTime not found; options inactive.");
+        return 0;
+    }
+    std::uintptr_t last_instance{};
+    bool was_set{}, freeze_held{};
+    int last_hour = -1;
+    float saved_multiplier = 1.0f;
+    for (;;) {
+        Sleep(100);
+        std::uintptr_t time{};
+        if (!game::read(slot, time) || !time) {
+            last_instance = 0;
+            freeze_held = false;
+            continue;
+        }
+        const bool new_instance = time != last_instance;
+        last_instance = time;
+
+        const bool set_on = value_of(set_time) != 0;
+        const int hour = value_of(time_hour);
+        if (set_on && (!was_set || hour != last_hour || new_instance)) {
+            const std::uint32_t target[3]{static_cast<std::uint32_t>(hour), 0, 0};
+            game::safe_write(time + 0x28, target, sizeof(target));
+        }
+        was_set = set_on;
+        last_hour = hour;
+
+        const auto multiplier_at = time + 0x38;
+        if (value_of(freeze_time)) {
+            float current{};
+            if (!game::read(multiplier_at, current)) continue;
+            if (!freeze_held) {
+                saved_multiplier = current > 0.0f && current < 1000.0f ? current : 1.0f;
+                freeze_held = true;
+            }
+            if (current != 0.0f) game::write(multiplier_at, 0.0f);
+        } else if (freeze_held) {
+            game::write(multiplier_at, saved_multiplier);
+            freeze_held = false;
+        }
+    }
+}
+
+// Forced weather (beta, r80): WorldAreaWeather's current entry holds the
+// weather type in the high word at +0x2A and again as a dword at +0x30, using
+// the WeatherLotParam values. Both are held every 2 s while the option is on.
+DWORD WINAPI weather_worker(void*) noexcept {
+    const std::uintptr_t slot = wait_for_singleton("WorldAreaWeather");
+    if (!slot) {
+        log(L"Weather: WorldAreaWeather not found; option inactive.");
+        return 0;
+    }
+    static constexpr std::uint16_t kTypes[]{0, 1, 10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 60};
+    for (;;) {
+        Sleep(2000);
+        if (!value_of(set_weather)) continue;
+        std::uintptr_t weather{};
+        if (!game::read(slot, weather) || !weather) continue;
+        const std::uint16_t type = kTypes[std::clamp(static_cast<int>(value_of(weather_type)), 0, 12)];
+        std::uint16_t current{};
+        std::uint32_t current_dword{};
+        if (!game::read(weather + 0x2A, current) || !game::read(weather + 0x30, current_dword)) continue;
+        if (current != type) game::write(weather + 0x2A, type);
+        if (current_dword != type) game::write(weather + 0x30, static_cast<std::uint32_t>(type));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Graphics options held by CSWindow (same bytes as the game's own menu; method
+// from FreecamMod). The game re-reads them every frame, so forcing 0 turns the
+// effect off completely, including the temporal anti-aliasing pass.
+
+std::uintptr_t* g_window_slot{};
+
+void resolve_window() noexcept {
+    try {
+        std::uint8_t* hit = find_unique(parse_pattern("48 8b 0d ? ? ? ? 48 85 c9 74 ? 48 83 c1 ? 48 8d 45"));
+        if (!hit) {
+            log(L"Vanilla site 'CSWindow' not found (or ambiguous); AA and motion blur options disabled.");
+            return;
+        }
+        std::int32_t relative{};
+        std::memcpy(&relative, hit + 3, sizeof(relative));
+        g_window_slot = reinterpret_cast<std::uintptr_t*>(hit + 7 + relative);
+        wchar_t message[160]{};
+        swprintf_s(message, L"Vanilla site 'CSWindow' found; pointer at eldenring.exe+0x%llX.",
+            static_cast<unsigned long long>(reinterpret_cast<std::uint8_t*>(g_window_slot) -
+                reinterpret_cast<std::uint8_t*>(game::image())));
+        log(message);
+    } catch (...) {
+        g_window_slot = nullptr;
+    }
+}
+
+// Map debug bytes read by the grace check (practice tool "FuncCheckGraces"):
+// +0 shows every map layer, +1 every grace, so the map can travel to all of
+// them while the option is on. Nothing is saved; turning it off restores the
+// game's own progress.
+std::uint8_t* g_map_flags{};
+
+void resolve_map_flags() noexcept {
+    try {
+        std::uint8_t* hit = find_unique(parse_pattern("0f b6 0d ? ? ? ? e8 ? ? ? ? 44 8b e0"));
+        if (!hit) {
+            log(L"Vanilla site 'map debug flags' not found (or ambiguous); grace and map options disabled.");
+            return;
+        }
+        std::int32_t relative{};
+        std::memcpy(&relative, hit + 3, sizeof(relative));
+        g_map_flags = hit + 7 + relative;
+        wchar_t message[160]{};
+        swprintf_s(message, L"Vanilla site 'map debug flags' found at eldenring.exe+0x%llX (bytes %u %u).",
+            static_cast<unsigned long long>(g_map_flags - reinterpret_cast<std::uint8_t*>(game::image())),
+            g_map_flags[0], g_map_flags[1]);
+        log(message);
+    } catch (...) {
+        g_map_flags = nullptr;
+    }
+}
+
+DWORD WINAPI window_option_worker(void*) noexcept {
+    struct Forced { Id id; std::ptrdiff_t offset; bool held; std::uint8_t saved; };
+    // Menu order AA, SSAO, depth of field, motion blur: depth of field sits
+    // between the two verified bytes (r77, confirm with the log line below).
+    Forced forced[]{{aa_off, 0xFC, false, 0}, {dof_off, 0x104, false, 0}, {motion_blur_off, 0x108, false, 0}};
+    for (;;) {
+        Sleep(250);
+        std::uintptr_t window{};
+        if (!game::read(reinterpret_cast<std::uintptr_t>(g_window_slot), window) || !window) continue;
+        for (auto& f : forced) {
+            std::uint8_t current{};
+            if (!game::read(window + f.offset, current)) continue;
+            if (value_of(f.id)) {
+                if (!f.held) {
+                    f.saved = current;
+                    f.held = true;
+                    wchar_t message[128]{};
+                    swprintf_s(message, L"Graphics option +0x%llX forced off (menu value %u).",
+                        static_cast<unsigned long long>(f.offset), current);
+                    log(message);
+                }
+                if (current != 0) game::write(window + f.offset, std::uint8_t{0});
+            } else if (f.held) {
+                if (f.saved <= 4) game::write(window + f.offset, f.saved);  // Off..Maximum
+                f.held = false;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Applying options
+
+bool g_paused{};
+
+void apply(Id id) noexcept {
+    AcquireSRWLockExclusive(&g_patch_lock);
+    const auto on = [](Id i) { return g_options[i].value != 0; };
+    switch (id) {
+    case fov_enabled:
+    case fov_percent:
+        if (on(fov_enabled)) install_fov_hook();
+        if (g_fov) {
+            g_fov->factor = value_of(fov_percent) / 100.0f;
+            g_fov->enabled = on(fov_enabled) ? 1u : 0u;
+        }
+        break;
+    case camera_rotate_off: set_site(g_camera_rotate, on(id)); break;
+    case camera_reset_off: set_site(g_camera_reset, on(id)); break;
+    case vignette_off: set_site(g_vignette, on(id)); break;
+    case chromatic_off: set_site(g_chromatic, on(id)); break;
+    case animation_distance: set_site(g_animation, on(id)); break;
+    case rune_loss_off: set_site(g_rune_loss, on(id)); break;
+    case pause_key:
+        if (!on(id) && g_paused) {
+            set_site(g_pause, false);
+            g_paused = false;
+        }
+        break;
+    case fps_unlock:
+    case fps_limit:
+    case refresh_rate: {
+        if (on(fps_unlock)) {
+            const float frame_time = 1.0f / static_cast<float>(value_of(fps_limit));
+            std::vector<std::uint8_t> bytes(4);
+            std::memcpy(bytes.data(), &frame_time, 4);
+            set_bytes(g_frametime, bytes);
+        } else {
+            set_site(g_frametime, false);
+        }
+        // The fullscreen mode request stores 60 Hz as an immediate. A chosen
+        // rate replaces it; otherwise the unlock clears it (driver default).
+        const int hz = value_of(refresh_rate);
+        if (hz != 0) {
+            std::vector<std::uint8_t> bytes(g_fullscreen_cap.replacement);
+            bytes[3] = static_cast<std::uint8_t>(hz);
+            set_bytes(g_fullscreen_cap, bytes);
+        } else {
+            set_site(g_fullscreen_cap, on(fps_unlock));
+        }
+        break;
+    }
+    case ultrawide: set_site(g_ultrawide, on(id)); break;
+    case skip_intro: set_site(g_intro, on(id)); break;
+    case aa_off: case motion_blur_off: case dof_off: break;  // window_option_worker keeps them in sync.
+    case status_immunity: break;  // status_worker
+    case set_time: case time_hour: case freeze_time: break;  // time_worker
+    case set_weather: case weather_type: break;  // weather_worker
+    case torrent_speed: break;  // enemy_speed_worker
+    case all_graces:
+    case reveal_map:
+        if (g_map_flags)
+            game::write<std::uint8_t>(reinterpret_cast<std::uintptr_t>(g_map_flags) + (id == all_graces ? 1 : 0),
+                on(id) ? 1 : 0);
+        break;
+    case camera_distance:
+    case damage_dealt: case damage_taken: case stamina_cost: case spell_fp_cost:
+    case enemy_hp: case runes_gained: case posture_dealt: case posture_taken:
+    case equip_weight: case status_buildup: case player_poise: case enemy_poise:
+    case player_poise_lock: case enemy_poise_lock: case loot_drop: case fast_travel_anywhere:
+    case buff_weapon: case buff_self: case buff_enemy: case ash_cost: case upgrade_cost:
+    case ash_no_rest: case ash_anywhere:
+    case weapon_bleed: case weapon_poison: case weapon_rot: case weapon_frost: case weapon_sleep:
+    case dmg_physical: case dmg_magic: case dmg_fire: case dmg_lightning: case dmg_holy:
+    case buildup_bleed: case buildup_poison: case buildup_rot: case buildup_frost: case buildup_sleep:
+    case buildup_madness: case buildup_blight:
+    case weapon_scaling: case weapon_weight:
+    case taken_physical: case taken_magic: case taken_fire: case taken_lightning: case taken_holy:
+    case buff_weapon_forever: case buff_self_forever: case perfect_guard:
+    case knockback_dealt: case knockback_taken:
+    case weapon_effects_enemies: case enemies_no_immunity: case flask_hp: case flask_fp:
+    case spell_stamina_cost: case spell_one_slot: case spell_no_requirements: case carry_max:
+    case shop_price: case craft_free: case weapon_requirements: case upgrade_free: case hide_helmet:
+        if (g_param_event) SetEvent(g_param_event);
+        break;
+    case skill_fp_cost:
+        apply_flag(skill_fp_cost);  // 0% also sets the engine's "skills without FP" flag
+        if (g_param_event) SetEvent(g_param_event);
+        break;
+    default:
+        apply_flag(id);
+        break;
+    }
+    ReleaseSRWLockExclusive(&g_patch_lock);
+    wake_workers();
+}
+
+bool available(Id id) noexcept {
+    switch (id) {
+    case fov_enabled: case fov_percent: return g_fov != nullptr || g_fov_site != nullptr;
+    case camera_rotate_off: return g_camera_rotate.ready;
+    case camera_reset_off: return g_camera_reset.ready;
+    case vignette_off: return g_vignette.ready;
+    case chromatic_off: return g_chromatic.ready;
+    case animation_distance: return g_animation.ready;
+    case rune_loss_off: return g_rune_loss.ready;
+    case pause_key: return g_pause.ready;
+    case fps_unlock: case fps_limit: return g_frametime.ready && g_fullscreen_cap.ready;
+    case ultrawide: return g_ultrawide.ready;
+    case refresh_rate: return g_fullscreen_cap.ready;
+    case skip_intro: return g_intro.ready;
+    case aa_off: case motion_blur_off: case dof_off: return g_window_slot != nullptr;
+    // Param tables load with the regulation file, after the menu is built; the
+    // row-size check on load disables a table whose layout does not match.
+    case camera_distance:
+    case damage_dealt: case damage_taken: case stamina_cost: case spell_fp_cost:
+    case enemy_hp: case runes_gained: case posture_dealt: case posture_taken:
+    case equip_weight: case status_buildup: case player_poise: case enemy_poise:
+    case player_poise_lock: case enemy_poise_lock: case loot_drop: case fast_travel_anywhere:
+    case buff_weapon: case buff_self: case buff_enemy: case ash_cost: case upgrade_cost:
+    case ash_no_rest: case ash_anywhere:
+    case weapon_bleed: case weapon_poison: case weapon_rot: case weapon_frost: case weapon_sleep:
+    case dmg_physical: case dmg_magic: case dmg_fire: case dmg_lightning: case dmg_holy:
+    case buildup_bleed: case buildup_poison: case buildup_rot: case buildup_frost: case buildup_sleep:
+    case buildup_madness: case buildup_blight:
+    case weapon_scaling: case weapon_weight:
+    case taken_physical: case taken_magic: case taken_fire: case taken_lightning: case taken_holy:
+    case buff_weapon_forever: case buff_self_forever: case perfect_guard:
+    case knockback_dealt: case knockback_taken:
+    case weapon_effects_enemies: case enemies_no_immunity: case flask_hp: case flask_fp:
+    case spell_stamina_cost: case spell_one_slot: case spell_no_requirements: case skill_fp_cost: case carry_max:
+    case shop_price: case craft_free: case weapon_requirements: case upgrade_free: case hide_helmet:
+        return g_statics.layout_2_7_1 && g_statics.regulation_manager;
+    case hp_regen: case fp_regen: case stamina_regen:
+    case speed_global: case speed_attack: case speed_spell: case speed_roll: case speed_move:
+    case speed_jump: case speed_item: case enemy_speed: case no_fall_damage:
+    case status_immunity:
+        return g_statics.layout_2_7_1 && g_statics.world_chr_man;
+    case set_time: case time_hour: case freeze_time:
+    case set_weather: case weather_type:
+        return g_statics.layout_2_7_1;
+    case torrent_speed: return g_statics.layout_2_7_1 && g_statics.world_chr_man;
+    case all_graces: case reveal_map: return g_map_flags != nullptr;
+    default:
+        return g_statics.chr_dbg_flags != 0;
+    }
+}
+
+// [General] <key> = 1, or the optional package's marker file beside the INI
+// (so installing a package never replaces the user's NativeTweaks.ini).
+bool optional_feature(const wchar_t* key, const wchar_t* marker_name) noexcept {
+    if (g_config_path.empty()) return false;
+    if (GetPrivateProfileIntW(L"General", key, 0, g_config_path.c_str()) != 0) return true;
+    std::wstring marker = g_config_path;
+    const std::size_t slash = marker.find_last_of(L"\\/");
+    marker.resize(slash == std::wstring::npos ? 0 : slash + 1);
+    marker += marker_name;
+    return GetFileAttributesW(marker.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+void load_settings() noexcept {
+    g_extended = optional_feature(L"ExtendedRanges", L"NativeTweaks.ExtendedRanges.ini");
+    if (!g_extended) {
+        for (const Scale& scale : g_scales) {
+            g_options[scale.id].minimum = scale.classic_minimum;
+            g_options[scale.id].maximum = scale.classic_maximum;
+            g_options[scale.id].step = scale.classic_step;
+        }
+    }
+    for (auto& option : g_options) {
+        const int stored = g_config_path.empty() ? option.fallback :
+            static_cast<int>(GetPrivateProfileIntW(L"Vanilla", option.key, option.fallback,
+                g_config_path.c_str()));
+        option.value = clamp_value(option, stored);
+    }
+    // r121: "Skills without FP" became Skill FP cost at 0%. An INI from before
+    // keeps its choice; the old key is removed once migrated.
+    if (!g_config_path.empty() &&
+        GetPrivateProfileIntW(L"Vanilla", L"SkillsWithoutFp", 0, g_config_path.c_str()) != 0) {
+        if (GetPrivateProfileIntW(L"Vanilla", g_options[skill_fp_cost].key, -1, g_config_path.c_str()) ==
+            static_cast<UINT>(-1)) {
+            g_options[skill_fp_cost].value = 0;
+            WritePrivateProfileStringW(L"Vanilla", g_options[skill_fp_cost].key, L"0", g_config_path.c_str());
+        }
+        WritePrivateProfileStringW(L"Vanilla", L"SkillsWithoutFp", nullptr, g_config_path.c_str());
+    }
+    for (auto& scale : g_scales) {
+        if (!g_extended) break;
+        const UINT stored = g_config_path.empty() ? 0 :
+            GetPrivateProfileIntW(L"Vanilla", scale.key, 0, g_config_path.c_str());
+        scale.index = static_cast<std::uint8_t>(stored < kScaleCount ? stored : 0);
+    }
+}
+
+DWORD WINAPI save_worker(void*) noexcept {
+    // Each WritePrivateProfileStringW rewrites the whole INI, so only the
+    // options that changed since the last save are written.
+    const std::size_t total = g_extended ? count + std::size(g_scales) : count;
+    int written[count + std::size(g_scales)]{};
+    bool known[count + std::size(g_scales)]{};
+    for (;;) {
+        WaitForSingleObject(g_save_event, INFINITE);
+        Sleep(400);  // Coalesce slider drags into one write.
+        for (std::size_t i = 0; i < total; ++i) {
+            const bool is_scale = i >= count;
+            const wchar_t* const key = is_scale ? g_scales[i - count].key : g_options[i].key;
+            const int current = is_scale ? g_scales[i - count].index : static_cast<int>(g_options[i].value);
+            if (known[i] && written[i] == current) continue;
+            wchar_t value[12]{};
+            swprintf_s(value, L"%d", current);
+            if (WritePrivateProfileStringW(L"Vanilla", key, value, g_config_path.c_str())) {
+                written[i] = current;
+                known[i] = true;
+            }
+        }
+    }
+}
+
+void request_save() noexcept {
+    if (g_save_event) SetEvent(g_save_event);
+}
+
+void ERUI_CALL option_changed(void* target, std::uint8_t value) noexcept {
+    auto* option = static_cast<Option*>(target);
+    if (!option) return;
+    option->value = clamp_value(*option, value);
+    apply(static_cast<Id>(option - g_options));
+    request_save();
+}
+
+void ERUI_CALL slider_changed(void* target, const ERUI_NumericSliderChangeContext* context) noexcept {
+    auto* option = static_cast<Option*>(target);
+    if (!option || !context || context->value.decimal_places != 0) return;
+    option->value = clamp_value(*option, static_cast<int>(context->value.scaled_value));
+    apply(static_cast<Id>(option - g_options));
+    request_save();
+}
+
+// Named sliders (weather): the index is the option value, minimum 0, step 1.
+void ERUI_CALL named_slider_changed(void* target, const ERUI_CustomSliderChangeContext* context) noexcept {
+    auto* option = static_cast<Option*>(target);
+    if (!option || !context) return;
+    option->value = clamp_value(*option, static_cast<int>(context->index));
+    apply(static_cast<Id>(option - g_options));
+    request_save();
+}
+
+bool is_named(Id i) noexcept { return i == weather_type; }
+
+// Fork export (r115) that colours labels away from their default; null when
+// ERNativeUI lacks it or the highlight is off.
+using SetRowDefaultFn = ERUI_Result (ERUI_CALL*)(ERUI_ProviderHandle, ERUI_RowHandle, std::int64_t);
+SetRowDefaultFn g_set_default{};
+
+// Newer fork export (r119): flags bit 0 = higher is worse, so the label turns
+// red above the default and green below it. Null on an older fork.
+using SetRowDefaultExFn = ERUI_Result (ERUI_CALL*)(ERUI_ProviderHandle, ERUI_RowHandle, std::int64_t,
+    std::uint32_t);
+SetRowDefaultExFn g_set_default_ex{};
+
+// Sliders where a higher value makes the game easier for enemies or costlier
+// for the player.
+bool higher_is_worse(Id id) noexcept {
+    switch (id) {
+    case damage_taken: case posture_taken: case stamina_cost: case spell_fp_cost:
+    case equip_weight: case enemy_hp: case enemy_poise: case enemy_speed:
+    case ash_cost: case upgrade_cost: case weapon_weight: case knockback_taken: case spell_stamina_cost:
+    case skill_fp_cost:
+    case taken_physical: case taken_magic: case taken_fire: case taken_lightning: case taken_holy:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void set_row_default(Id id, erui::RowHandle row, std::int64_t value) noexcept {
+    if (!g_registration) return;
+    if (g_set_default_ex)
+        (void)g_set_default_ex(g_registration->provider_handle(), row, value, higher_is_worse(id) ? 1u : 0u);
+    else if (g_set_default)
+        (void)g_set_default(g_registration->provider_handle(), row, value);
+}
+
+// The slider position that gives the game default under the current scale,
+// so the label colour follows the effective value.
+void sync_scaled_default(const Scale& scale) noexcept {
+    const auto& option = g_options[scale.id];
+    if (!g_set_default || !g_registration || option.row == ERUI_INVALID_ROW) return;
+    const int factor = kScaleFactors[scale.index];
+    const int value = clamp_value(option, (option.fallback + factor / 2) / factor);
+    set_row_default(scale.id, option.row, value);
+}
+
+// Fork export (r108; numeric sliders accepted since r119): relabels every
+// position so a scaled slider shows the value it applies (250% at x10 reads
+// 2500%). An older fork rejects numeric rows and keeps the base value.
+using SetSliderTextsFn = ERUI_Result (ERUI_CALL*)(ERUI_ProviderHandle, ERUI_RowHandle,
+    const ERUI_Utf16View*, std::uint32_t);
+SetSliderTextsFn g_set_slider_texts{};
+
+void sync_scaled_texts(const Scale& scale) noexcept {
+    const auto& option = g_options[scale.id];
+    if (!g_set_slider_texts || !g_registration || option.row == ERUI_INVALID_ROW) return;
+    try {
+        const int factor = kScaleFactors[scale.index];
+        std::vector<std::wstring> texts;
+        for (int value = option.minimum; value <= option.maximum; value += option.step)
+            texts.push_back(std::to_wstring(value * factor) + option.suffix);
+        std::vector<ERUI_Utf16View> views(texts.size());
+        for (std::size_t k = 0; k < texts.size(); ++k) {
+            views[k].data = reinterpret_cast<const std::uint16_t*>(texts[k].c_str());
+            views[k].length = static_cast<std::uint32_t>(texts[k].size());
+        }
+        (void)g_set_slider_texts(g_registration->provider_handle(), option.row, views.data(),
+            static_cast<std::uint32_t>(views.size()));
+    } catch (...) {
+    }
+}
+
+void ERUI_CALL scale_changed(void* target, const ERUI_CustomSliderChangeContext* context) noexcept {
+    auto* scale = static_cast<Scale*>(target);
+    if (!scale || !context || context->index >= kScaleCount) return;
+    scale->index = static_cast<std::uint8_t>(context->index);
+    sync_scaled_default(*scale);
+    sync_scaled_texts(*scale);
+    apply(scale->id);
+    request_save();
+}
+
+void restore_option(Id i) noexcept {
+    auto& option = g_options[i];
+    option.value = option.fallback;
+    Scale* const scale = scale_of(i);
+    if (scale) {
+        const bool was_scaled = scale->index != 0;
+        scale->index = 0;
+        sync_scaled_default(*scale);
+        if (was_scaled) sync_scaled_texts(*scale);
+        if (g_registration && scale->row != ERUI_INVALID_ROW)
+            (void)g_registration->set_custom_slider_index(scale->row, 0);
+    }
+    apply(i);
+    if (!g_registration || option.row == ERUI_INVALID_ROW) return;
+    if (option.kind == Kind::toggle)
+        (void)g_registration->set_value(option.row, static_cast<std::uint8_t>(option.value));
+    else if (is_named(i))
+        (void)g_registration->set_custom_slider_index(option.row, static_cast<std::uint32_t>(option.value));
+    else
+        (void)g_registration->set_numeric_slider_value(option.row, option.value);
+}
+
+void ERUI_CALL restore_defaults(void*) noexcept {
+    for (std::size_t i = 0; i < count; ++i) restore_option(static_cast<Id>(i));
+    request_save();
+    log(L"Vanilla settings restored to game defaults.");
+}
+
+// The pause key toggles the same byte techiew's PauseTheGame uses; it only
+// listens while the game window has focus.
+DWORD WINAPI pause_worker(void*) noexcept {
+    // XInput is loaded at runtime so the hub does not import it.
+    using XInputGetStateFn = DWORD(WINAPI*)(DWORD, void*);
+    XInputGetStateFn get_state{};
+    if (HMODULE xinput = LoadLibraryW(L"xinput1_4.dll"))
+        get_state = reinterpret_cast<XInputGetStateFn>(GetProcAddress(xinput, "XInputGetState"));
+    if (!get_state) log(L"XInput not available; pause works from the keyboard only.");
+    // XInputGetState on an empty slot is slow (it can stall for milliseconds,
+    // and the game's own input polling may wait behind it), so a single empty
+    // slot is rechecked every 2 s, in turn.
+    bool connected[4]{};
+    ULONGLONG next_probe{};
+    DWORD probe_pad{};
+    const auto start_pressed = [&]() noexcept {
+        if (!get_state) return false;
+        struct { DWORD packet; WORD buttons; std::uint8_t rest[10]; } state{};
+        const ULONGLONG now = GetTickCount64();
+        const bool probe = now >= next_probe;
+        if (probe) next_probe = now + 2000;
+        bool pressed{};
+        for (DWORD pad = 0; pad < 4; ++pad) {
+            if (!connected[pad] && !(probe && pad == probe_pad)) continue;
+            connected[pad] = get_state(pad, &state) == ERROR_SUCCESS;
+            if (connected[pad] && (state.buttons & 0x0010)) pressed = true;  // START
+        }
+        if (probe) probe_pad = (probe_pad + 1) % 4;
+        return pressed;
+    };
+    bool was_down{};
+    for (;;) {
+        Sleep(15);
+        if (!value_of(pause_key)) {
+            was_down = false;
+            idle_wait();
+            continue;
+        }
+        DWORD pid{};
+        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+        const bool focused = pid == GetCurrentProcessId();
+        const bool down = focused && ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) || start_pressed());
+        if (down && !was_down) {
+            AcquireSRWLockExclusive(&g_patch_lock);
+            if (set_site(g_pause, !g_paused)) g_paused = !g_paused;
+            ReleaseSRWLockExclusive(&g_patch_lock);
+            log(g_paused ? L"Game paused by hotkey." : L"Game resumed by hotkey.");
+        }
+        was_down = down;
+    }
+}
+
+void start_thread(LPTHREAD_START_ROUTINE routine, const wchar_t* name) noexcept {
+    if (HANDLE thread = CreateThread(nullptr, 0, routine, nullptr, 0, nullptr)) {
+        perf::thread_started(name, thread);
+        CloseHandle(thread);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Menu text
+
+struct Text { const wchar_t* label; const wchar_t* help; };
+
+enum Category : std::size_t {
+    cat_player, cat_resources, cat_speed, cat_buffs, cat_dealt, cat_taken, cat_status, cat_weapon,
+    cat_enemies, cat_spirits, cat_runes, cat_map, cat_world, cat_camera, cat_image, cat_display, cat_count
+};
+
+// Option texts follow the order of Id. Options marked (beta) depend on game
+// structures that are not fully confirmed and may not work every time.
+struct Texts {
+    Text root;
+    Text categories[cat_count];
+    Text options[count];
+    Text restore;
+    Text restore_page;
+    const wchar_t* unavailable;
+};
+
+const Texts kEnglish{
+    {L"Vanilla Settings", L"Extra options for Elden Ring itself. Changes apply instantly. Offline only (EAC off). Options marked (beta) may not always work."},
+    {
+        {L"Player & Torrent", L"Your survival, regeneration, equipment weight, requirements and poise, plus Torrent."},
+        {L"Resources & Costs", L"Stamina, FP, items, ammunition and what actions cost."},
+        {L"Player Speed", L"Animation speed for the player, overall and per action."},
+        {L"Buffs & Durations", L"How long buffs, greases and enemy debuffs last, or make them permanent."},
+        {L"Damage Dealt", L"Your damage, per element, stat scaling, posture damage and knockback."},
+        {L"Damage Taken", L"Enemy damage to you, per element, posture damage, knockback and guarding."},
+        {L"Status Effects", L"How fast each status builds up for everyone, your immunity and enemy immunities."},
+        {L"Weapon Effects", L"Add status effects to your attacks, each with its own switch."},
+        {L"Enemies", L"Enemy health, poise, speed and behaviour."},
+        {L"Spirit Ashes", L"Summoning cost and where and when spirits can be called."},
+        {L"Runes & Loot", L"Runes, item drops, upgrade costs, shop prices and crafting."},
+        {L"Map & Travel", L"Graces, map reveal and fast travel."},
+        {L"World", L"Time of day and weather."},
+        {L"Camera", L"Field of view and camera behaviour."},
+        {L"Image", L"Post-processing and level of detail."},
+        {L"Display & System", L"Frame rate, aspect ratio, pause and startup."},
+    },
+    {
+        {L"Custom field of view", L"Scale the game's field of view. Applies instantly."},
+        {L"Field of view (%)", L"100% is the game's own value. Zoom effects are preserved."},
+        {L"Disable camera auto-rotation", L"The camera no longer swings behind you while moving."},
+        {L"Disable camera recentering", L"Lock-on without a target no longer snaps the camera forward."},
+        {L"Camera distance (%)", L"Scales how far the camera sits behind you. Applies when the camera changes: mount, lock on or move to another area."},
+        {L"Remove vignette", L"Removes the darkened screen edges."},
+        {L"Remove chromatic aberration", L"Removes the colour fringing at the screen edges."},
+        {L"Full animation distance", L"Distant enemies and NPCs animate at full rate. Slightly higher CPU cost."},
+        {L"Disable anti-aliasing (TAA)", L"Forces the game's anti-aliasing off, including the temporal filter. Your menu choice is restored when turned off."},
+        {L"Disable motion blur", L"Forces the game's motion blur off. Your menu choice is restored when turned off."},
+        {L"Disable depth of field", L"Forces the game's depth of field off. Your menu choice is restored when turned off."},
+        {L"Invincible", L"You take no damage."},
+        {L"Cannot die", L"Damage still lands, but your health never drops below 1."},
+        {L"Infinite stamina", L"Actions no longer consume stamina."},
+        {L"Infinite FP", L"Spells and skills no longer consume FP."},
+        {L"Infinite consumables", L"Using items does not reduce their count."},
+        {L"Infinite arrows and bolts", L"Ammunition is not consumed."},
+        {L"Health regeneration (%/s)", L"Restores this share of your maximum health every second."},
+        {L"FP regeneration (%/s)", L"Restores this share of your maximum FP every second."},
+        {L"Extra stamina regeneration (%/s)", L"Adds this share of your maximum stamina every second."},
+        {L"Equipment weight (%)", L"Scales the weight of weapons and armour. 0% always gives a light load."},
+        {L"Poise (%)", L"Scales the poise of your armour. Re-equip a piece of armour to refresh it."},
+        {L"Infinite poise", L"Normal hits never stagger you. Needs one armour piece; re-equip it to refresh. Grabs still work."},
+        {L"No fall damage", L"Falls never hurt or kill you or Torrent, whatever the height, on foot or riding. In bottomless pits you keep falling."},
+        {L"Status immunity (beta)", L"BETA: may not cover every effect. Poison, rot, bleed, blight, frost, sleep and madness never build up on you. Enemies are unaffected."},
+        {L"Damage dealt (%)", L"Scales your attacks and spells. Applies from the next hit."},
+        {L"Damage taken (%)", L"Scales enemy attacks. Also affects attacks between NPCs and from spirit ashes."},
+        {L"Posture damage dealt (%)", L"Scales how fast your attacks break enemy poise and stance."},
+        {L"Posture damage taken (%)", L"Scales how fast enemy attacks break your poise. Also affects NPCs and spirit ashes."},
+        {L"Stamina cost (%)", L"Scales the stamina used by your attacks and actions."},
+        {L"Spell FP cost (%)", L"Scales the FP cost of sorceries and incantations."},
+        {L"Status buildup (%)", L"Poison, rot, bleed, blight, frost, sleep and madness. Applies to everyone, you included."},
+        {L"One-hit kills", L"Your hits defeat enemies instantly."},
+        {L"Weapon buff duration (%)", L"Greases and weapon enchantments. Applies to the next buff you cast or use."},
+        {L"Self buff duration (%)", L"Buff spells and incantations, boluses and other timed effects on you and your allies. Applies to the next one."},
+        {L"Enemy debuff duration (%)", L"Timed effects aimed at enemies, such as defence reductions. Also affects enemy debuffs on you."},
+        {L"Overall speed (%)", L"Scales all of your animations: movement, attacks, rolls and spells."},
+        {L"Attack speed (%)", L"Weapon attack animations. Multiplies the overall speed."},
+        {L"Spell speed (%)", L"Spell casting animations. Multiplies the overall speed."},
+        {L"Roll and dodge speed (%)", L"Rolls and backsteps. Multiplies the overall speed."},
+        {L"Movement speed (%)", L"Walking, running and sprinting. Multiplies the overall speed."},
+        {L"Jump speed (%)", L"Jump take-off, fall and landing. Jumping attacks use the attack speed. Multiplies the overall speed."},
+        {L"Enemy health (%)", L"Scales enemy health. Applies to enemies loaded afterwards: rest at a grace."},
+        {L"Enemy poise (%)", L"Scales how much enemies withstand before staggering. Applies to enemies loaded afterwards: rest at a grace."},
+        {L"Enemies have infinite poise", L"Enemies, NPCs and spirit ashes are never staggered. Applies after resting at a grace."},
+        {L"Enemy speed (%)", L"Scales the animation speed of every other character: enemies, NPCs and spirit ashes. Torrent keeps its own speed. Applies instantly."},
+        {L"Enemies do not attack", L"AI-controlled characters stop attacking."},
+        {L"Enemies do not move", L"AI-controlled characters stand still."},
+        {L"Disable enemy AI", L"AI-controlled characters stop thinking."},
+        {L"Torrent cannot die", L"Your mount never falls."},
+        {L"Torrent speed (%)", L"Scales Torrent's animation speed, so it gallops, jumps and turns faster. Applies instantly, on foot or riding."},
+        {L"Keep runes on death", L"You no longer drop runes when you die."},
+        {L"Runes gained (%)", L"Scales runes from defeated enemies. Applies to enemies loaded afterwards."},
+        {L"Item drop rate (%)", L"Scales the chance that enemies drop items. 200% roughly doubles uncommon drops. Stacks with item discovery."},
+        {L"Spirit ash cost (%)", L"Scales the FP and HP needed to summon spirit ashes. 0% makes them free."},
+        {L"Upgrade cost (%)", L"Scales the runes the smith charges to upgrade weapons and Roderika charges to upgrade spirit ashes. Materials are still needed unless Upgrade without materials is on. 0% makes it free."},
+        {L"Pause (Esc / Start)", L"Press Esc or the controller's Start button to pause or resume the game. Both also open the game menu."},
+        {L"Set time of day", L"Moves the world clock to the hour below, like resting at a grace. Changing the hour applies it again."},
+        {L"Hour", L"Hour of the day (0-23) used by Set time of day."},
+        {L"Freeze time", L"Stops the world clock, so the current time of day stays until turned off."},
+        {L"Force weather (beta)", L"BETA: may or may not work. Keeps the weather below; give it a minute or two to blend in. Snow and sandstorm may only show briefly, or only in regions that have that weather."},
+        {L"Weather", L"Weather kept while the option above is on."},
+        {L"Show all graces", L"Every Site of Grace appears on the map and can be travelled to. Nothing is saved: turning it off restores your discovered graces."},
+        {L"Reveal the whole map", L"Shows every map fragment area. Nothing is saved: turning it off restores your own map."},
+        {L"Fast travel anywhere", L"Allows fast travel from inside legacy dungeons and other closed areas. Nearby enemies still block it."},
+        {L"Resummon without resting (beta)", L"BETA: after a spirit falls you can call it again without resting at a grace. Turning it off restores the usual limit."},
+        {L"Summon far from monuments (beta)", L"BETA: greatly widens each summoning monument's reach so ashes work outside its area. Turning it off restores the usual reach."},
+        {L"Unlock frame rate", L"Raises the 60 FPS limit."},
+        {L"Frame rate limit", L"Maximum FPS while the frame rate is unlocked."},
+        {L"Allow ultrawide", L"Removes the 16:9 black bars on wider monitors. Reapply your resolution if needed."},
+        {L"Fullscreen refresh rate (Hz)", L"Refresh rate requested in exclusive fullscreen; the game normally asks for 60 Hz. Set your monitor's rate. 0 leaves it to the frame rate unlock. Re-enter fullscreen to apply."},
+        {L"Skip intro logos", L"Skips the logos at startup. Takes effect on the next launch."},
+        {L"Weapon: hemorrhage", L"Your attacks build up hemorrhage (bleed). Uses the buildup of the game's own weapons. Applies from the next hit, also to spells and skills that hit. Up to five effects per attack."},
+        {L"Weapon: poison", L"Your attacks build up poison. Uses the buildup of the game's own weapons. Applies from the next hit, also to spells and skills that hit. Up to five effects per attack."},
+        {L"Weapon: scarlet rot", L"Your attacks build up scarlet rot. Uses the buildup of the game's own weapons. Applies from the next hit, also to spells and skills that hit. Up to five effects per attack."},
+        {L"Weapon: frostbite", L"Your attacks build up frostbite. Uses the buildup of the game's own weapons. Applies from the next hit, also to spells and skills that hit. Up to five effects per attack."},
+        {L"Weapon: sleep", L"Your attacks build up sleep. Uses the buildup of the game's own weapons. Applies from the next hit, also to spells and skills that hit. Up to five effects per attack."},
+        {L"Physical damage (%)", L"Scales the physical part of your attacks and spells. Multiplies Damage dealt. Applies from the next hit."},
+        {L"Magic damage (%)", L"Scales the magic part of your attacks and spells. Multiplies Damage dealt. Applies from the next hit."},
+        {L"Fire damage (%)", L"Scales the fire part of your attacks and spells. Multiplies Damage dealt. Applies from the next hit."},
+        {L"Lightning damage (%)", L"Scales the lightning part of your attacks and spells. Multiplies Damage dealt. Applies from the next hit."},
+        {L"Holy damage (%)", L"Scales the holy part of your attacks and spells. Multiplies Damage dealt. Applies from the next hit."},
+        {L"Weapon stat scaling (%)", L"Scales how much Strength, Dexterity, Intelligence and Faith add to weapon damage. Re-equip your weapon to refresh it."},
+        {L"Weapon weight (%)", L"Scales the weight of weapons only. Multiplies Equipment weight."},
+        {L"Physical damage taken (%)", L"Scales the physical part of enemy attacks. Multiplies Damage taken."},
+        {L"Magic damage taken (%)", L"Scales the magic part of enemy attacks. Multiplies Damage taken."},
+        {L"Fire damage taken (%)", L"Scales the fire part of enemy attacks. Multiplies Damage taken."},
+        {L"Lightning damage taken (%)", L"Scales the lightning part of enemy attacks. Multiplies Damage taken."},
+        {L"Holy damage taken (%)", L"Scales the holy part of enemy attacks. Multiplies Damage taken."},
+        {L"Hemorrhage buildup (%)", L"How fast hemorrhage builds up, on enemies and on you. 0% turns it off. Multiplies Status buildup."},
+        {L"Poison buildup (%)", L"How fast poison builds up, on enemies and on you. 0% turns it off. Multiplies Status buildup."},
+        {L"Scarlet rot buildup (%)", L"How fast scarlet rot builds up, on enemies and on you. 0% turns it off. Multiplies Status buildup."},
+        {L"Frostbite buildup (%)", L"How fast frostbite builds up, on enemies and on you. 0% turns it off. Multiplies Status buildup."},
+        {L"Sleep buildup (%)", L"How fast sleep builds up, on enemies and on you. 0% turns it off. Multiplies Status buildup."},
+        {L"Madness buildup (%)", L"How fast madness builds up, on enemies and on you. 0% turns it off. Multiplies Status buildup."},
+        {L"Death blight buildup (%)", L"How fast death blight builds up, on enemies and on you. 0% turns it off. Multiplies Status buildup."},
+        {L"Permanent weapon buffs", L"Greases and weapon enchantments never wear off. Applies to the next buff you use. Overrides Weapon buff duration."},
+        {L"Permanent self buffs (beta)", L"BETA: buff spells, incantations, boluses and other timed effects on you and your allies never wear off. Applies to the next one. Overrides Self buff duration."},
+        {L"Perfect guard", L"Every weapon and shield blocks all physical, magic, fire and lightning damage. Holy damage keeps its usual guard. Re-equip your shield to refresh it."},
+        {L"Knockback dealt (%)", L"How far your hits push enemies. Applies from the next hit."},
+        {L"Knockback taken (%)", L"How far enemy hits push you. Also affects NPCs and spirit ashes."},
+        {L"Effects on enemy attacks too", L"Enemies, NPCs and spirit ashes also apply the weapon effects turned on above. Makes the game harder."},
+        {L"Remove enemy immunities (beta)", L"BETA: enemies immune to poison, rot, bleed, frostbite or sleep get a typical resistance instead. Madness and death blight still only affect player-type characters. Applies to enemies loaded afterwards: rest at a grace."},
+        {L"Crimson flask healing (%)", L"Scales the HP restored by the Flask of Crimson Tears, at every upgrade level. 0% heals nothing."},
+        {L"Cerulean flask FP (%)", L"Scales the FP restored by the Flask of Cerulean Tears, at every upgrade level. 0% restores nothing."},
+        {L"Spell stamina cost (%)", L"Scales the stamina used by sorceries and incantations, charged casts included."},
+        {L"Spells use one slot", L"Spells that take 2 or 3 memory slots take 1. Other spells are unchanged."},
+        {L"Ignore spell requirements", L"Cast spells without the Intelligence and Faith they ask for. Arcane requirements are not included."},
+        {L"Skill FP cost (%)", L"Scales the FP used by Ashes of War, charged stages and follow-ups included. 0% makes them free and keeps at least 1 FP, which the game needs for the full skill."},
+        {L"Carry up to 999 of each item", L"Stackable items hold 999 on you and in the chest. Unique items (key items, whistle, flasks) are unchanged."},
+        {L"Item use speed (%)", L"Drinking flasks, using consumables and picking up items. Multiplies the overall speed."},
+        {L"Shop prices (%)", L"Scales what merchants and other shops charge, in runes or in items such as Dragon Hearts. 0% makes everything free. Trades for remembrances still need them. Applies the next time you open a shop."},
+        {L"Craft without materials (beta)", L"BETA: crafting recipes need no materials. You still need the cookbook and the crafting kit. Turning it off restores the usual materials."},
+        {L"Weapon stat requirements (%)", L"Scales the Strength, Dexterity, Intelligence, Faith and Arcane needed to wield weapons, shields, staves and seals. 0% removes them. Re-equip your weapon to refresh it."},
+        {L"Upgrade without materials (beta)", L"BETA: upgrading weapons (smithing and somber stones) and spirit ashes (glovewort) needs no materials. Runes are still charged unless Upgrade cost is 0%. Turning it off restores the usual materials."},
+        {L"Hide helmet", L"Your head armour looks like a bare head, so your face and hair show. Defence, poise, weight and effects are unchanged. Re-equip the helmet or pass a loading screen to refresh it. Full-body outfits are not affected."},
+    },
+    {L"Restore game defaults", L"Turn every vanilla option off and restore the original game values."},
+    {L"Restore defaults", L"Restore the options on this page to the original game values."},
+    L"Unavailable in this game version: the data it changes was not found.",
+};
+
+const Texts kSpanish{
+    {L"Ajustes vanilla", L"Opciones extra del propio Elden Ring. Se aplican al momento. Solo sin conexión (EAC desactivado). Las opciones marcadas (beta) pueden no funcionar siempre."},
+    {
+        {L"Jugador y Torrent", L"Tu supervivencia, regeneración, peso y requisitos del equipo, equilibrio y Torrent."},
+        {L"Recursos y costes", L"Aguante, PC, objetos, munición y lo que cuestan las acciones."},
+        {L"Velocidad del jugador", L"Velocidad de animación del jugador, general y por acción."},
+        {L"Mejoras y duraciones", L"Cuánto duran las mejoras, grasas y efectos sobre enemigos, o hacerlos permanentes."},
+        {L"Daño infligido", L"Tu daño, por elemento, escalado de atributos, daño a la postura y retroceso."},
+        {L"Daño recibido", L"El daño enemigo que recibes, por elemento, daño a la postura, retroceso y bloqueo."},
+        {L"Estados alterados", L"Acumulación de cada estado para todos, tu inmunidad y la de los enemigos."},
+        {L"Efectos de arma", L"Añade estados alterados a tus ataques, cada uno con su interruptor."},
+        {L"Enemigos", L"Vida, equilibrio, velocidad y comportamiento de los enemigos."},
+        {L"Cenizas espirituales", L"Coste de invocación y dónde y cuándo puedes llamar a los espíritus."},
+        {L"Runas y botín", L"Runas, objetos que sueltan los enemigos, coste de mejora, precios de tiendas y fabricación."},
+        {L"Mapa y viaje", L"Gracias, mapa revelado y viaje rápido."},
+        {L"Mundo", L"Hora del día y clima."},
+        {L"Cámara", L"Campo de visión y comportamiento de la cámara."},
+        {L"Imagen", L"Posprocesado y nivel de detalle."},
+        {L"Pantalla y sistema", L"FPS, relación de aspecto, pausa y arranque."},
+    },
+    {
+        {L"Campo de visión personalizado", L"Escala el campo de visión del juego. Se aplica al momento."},
+        {L"Campo de visión (%)", L"100% es el valor del juego. Los efectos de zoom se conservan."},
+        {L"Desactivar autorrotación de cámara", L"La cámara deja de girar sola detrás de ti al moverte."},
+        {L"Desactivar recentrado de cámara", L"Fijar sin objetivo ya no recoloca la cámara hacia delante."},
+        {L"Distancia de cámara (%)", L"Escala lo lejos que se sitúa la cámara detrás de ti. Se aplica cuando cambia la cámara: montar, fijar objetivo o cambiar de zona."},
+        {L"Quitar viñeta", L"Elimina el oscurecimiento de los bordes de la pantalla."},
+        {L"Quitar aberración cromática", L"Elimina los bordes de color en los laterales de la pantalla."},
+        {L"Animaciones a distancia completa", L"Los enemigos y PNJ lejanos se animan con fluidez completa. Usa algo más de CPU."},
+        {L"Desactivar antialiasing (TAA)", L"Desactiva el antialiasing, incluido el filtro temporal. Al quitarlo vuelve tu ajuste del menú."},
+        {L"Desactivar desenfoque de movimiento", L"Fuerza el desenfoque de movimiento a desactivado. Al quitarlo se restaura tu ajuste del menú."},
+        {L"Desactivar profundidad de campo", L"Fuerza la profundidad de campo a desactivada. Al quitarlo se restaura tu ajuste del menú."},
+        {L"Invencible", L"No recibes daño."},
+        {L"No morir", L"Recibes los golpes, pero tu vida nunca baja de 1."},
+        {L"Aguante infinito", L"Las acciones no gastan aguante."},
+        {L"PC infinitos", L"Los hechizos y habilidades no gastan PC."},
+        {L"Consumibles infinitos", L"Usar objetos no reduce su cantidad."},
+        {L"Flechas y virotes infinitos", L"La munición no se gasta."},
+        {L"Regeneración de vida (%/s)", L"Recupera este porcentaje de tu vida máxima cada segundo."},
+        {L"Regeneración de PC (%/s)", L"Recupera este porcentaje de tus PC máximos cada segundo."},
+        {L"Regeneración extra de aguante (%/s)", L"Añade este porcentaje de tu aguante máximo cada segundo."},
+        {L"Peso del equipo (%)", L"Escala el peso de armas y armaduras. Con 0% siempre llevas carga ligera."},
+        {L"Equilibrio (%)", L"Escala el equilibrio de tu armadura. Vuelve a equipar una pieza de armadura para actualizarlo."},
+        {L"Equilibrio infinito", L"Los golpes normales no te hacen tambalear. Requiere una pieza de armadura; reequípala. Los agarres siguen."},
+        {L"Sin daño por caída", L"Las caídas nunca te dañan ni te matan a ti ni a Torrent, sea cual sea la altura, a pie o montado. En abismos sigues cayendo."},
+        {L"Inmunidad a estados alterados (beta)", L"BETA: puede no cubrir todos los efectos. Veneno, putrefacción, hemorragia, muerte, congelación, sueño y locura no se acumulan en ti. No afecta a enemigos."},
+        {L"Daño infligido (%)", L"Escala tus ataques y hechizos. Se aplica desde el siguiente golpe."},
+        {L"Daño recibido (%)", L"Escala los ataques enemigos. También afecta a los ataques entre PNJ y a las cenizas espirituales."},
+        {L"Daño a la postura infligido (%)", L"Escala lo rápido que tus ataques rompen la postura y el equilibrio enemigos."},
+        {L"Daño a la postura recibido (%)", L"Escala lo rápido que los ataques enemigos rompen tu equilibrio. También afecta a PNJ y cenizas espirituales."},
+        {L"Coste de aguante (%)", L"Escala el aguante que gastan tus ataques y acciones."},
+        {L"Coste de PC de hechizos (%)", L"Escala el coste en PC de hechicerías y encantamientos."},
+        {L"Acumulación de estados (%)", L"Veneno, putrefacción, hemorragia, muerte, congelación, sueño y locura. Afecta a todos, también a ti."},
+        {L"Matar de un golpe", L"Tus golpes derrotan a los enemigos al instante."},
+        {L"Duración de mejoras de arma (%)", L"Grasas y encantamientos de arma. Se aplica a la siguiente mejora que uses."},
+        {L"Duración de mejoras propias (%)", L"Hechizos y encantamientos de mejora, bolos y otros efectos temporales sobre ti y tus aliados. Se aplica al siguiente."},
+        {L"Duración de efectos sobre enemigos (%)", L"Efectos temporales dirigidos a enemigos, como reducir su defensa. También afecta a los que los enemigos te aplican."},
+        {L"Velocidad general (%)", L"Escala todas tus animaciones: movimiento, ataques, esquivas y hechizos."},
+        {L"Velocidad de ataque (%)", L"Animaciones de ataque con armas. Se multiplica por la velocidad general."},
+        {L"Velocidad de hechizos (%)", L"Animaciones de lanzamiento de hechizos. Se multiplica por la velocidad general."},
+        {L"Velocidad de esquiva (%)", L"Volteretas y pasos atrás. Se multiplica por la velocidad general."},
+        {L"Velocidad de movimiento (%)", L"Andar, correr y esprintar. Se multiplica por la velocidad general."},
+        {L"Velocidad de salto (%)", L"Despegue, caída y aterrizaje. Los ataques en salto usan la de ataque. Se multiplica por la general."},
+        {L"Vida de enemigos (%)", L"Escala la vida enemiga. Se aplica a los enemigos que se carguen después: descansa en una gracia."},
+        {L"Equilibrio de enemigos (%)", L"Escala cuánto aguantan los enemigos antes de tambalearse. Se aplica tras descansar en una gracia."},
+        {L"Enemigos con equilibrio infinito", L"Enemigos, PNJ y cenizas nunca se tambalean por golpes. Se aplica tras descansar en una gracia."},
+        {L"Velocidad de enemigos (%)", L"Velocidad de animación de enemigos, PNJ y cenizas espirituales. Torrent mantiene su propia velocidad. Se aplica al momento."},
+        {L"Los enemigos no atacan", L"Los personajes controlados por la IA dejan de atacar."},
+        {L"Los enemigos no se mueven", L"Los personajes controlados por la IA se quedan quietos."},
+        {L"Desactivar IA enemiga", L"Los personajes controlados por la IA dejan de pensar."},
+        {L"Torrent no muere", L"Tu montura nunca cae."},
+        {L"Velocidad de Torrent (%)", L"Escala la velocidad de animación de Torrent: galopa, salta y gira más rápido. Se aplica al momento, a pie o montado."},
+        {L"Conservar runas al morir", L"Ya no pierdes las runas al morir."},
+        {L"Runas obtenidas (%)", L"Escala las runas de los enemigos derrotados. Se aplica a los enemigos que se carguen después."},
+        {L"Tasa de botín (%)", L"Probabilidad de que los enemigos suelten objetos. 200% duplica los poco comunes. Se suma al descubrimiento."},
+        {L"Coste de cenizas espirituales (%)", L"Escala los PC y la vida necesarios para invocar cenizas espirituales. Con 0% son gratis."},
+        {L"Coste de mejora (%)", L"Escala las runas que cobran el herrero por mejorar armas y Roderika por mejorar cenizas de espíritu. Los materiales siguen haciendo falta salvo con Mejorar sin materiales. Con 0% es gratis."},
+        {L"Pausa (Esc / Start)", L"Pulsa Esc o el botón Start del mando para pausar o reanudar el juego. Ambos abren también el menú del juego."},
+        {L"Fijar hora del día", L"Lleva el reloj del mundo a la hora de abajo, como al descansar en una gracia. Cambiar la hora la vuelve a aplicar."},
+        {L"Hora", L"Hora del día (0-23) que usa Fijar hora del día."},
+        {L"Congelar el tiempo", L"Detiene el reloj del mundo: la hora actual se mantiene hasta desactivarlo."},
+        {L"Forzar clima (beta)", L"BETA: puede funcionar o no. Mantiene el clima de abajo; dale uno o dos minutos para que la transición se complete. La nieve y la tormenta de arena pueden verse solo unos segundos, o solo en las regiones que tienen ese clima."},
+        {L"Clima", L"Clima que se mantiene mientras la opción de arriba está activa."},
+        {L"Mostrar todas las gracias", L"Todos los Lugares de Gracia aparecen en el mapa y puedes viajar a ellos. No se guarda: al desactivarlo vuelven tus gracias descubiertas."},
+        {L"Revelar el mapa completo", L"Muestra todas las zonas de fragmentos de mapa. No se guarda: al desactivarlo vuelve tu propio mapa."},
+        {L"Viaje rápido en cualquier sitio", L"Permite viajar desde dentro de mazmorras legado y otras zonas cerradas. Los enemigos cercanos aún lo impiden."},
+        {L"Reinvocar sin descansar (beta)", L"BETA: tras caer una ceniza puedes volver a invocarla sin descansar en una gracia. Al desactivarlo vuelve el límite original."},
+        {L"Invocar lejos de los monumentos (beta)", L"BETA: amplía mucho el alcance de cada monumento de invocación para usar cenizas fuera de su zona. Al desactivarlo vuelve el alcance original."},
+        {L"Desbloquear FPS", L"Quita el límite de 60 FPS."},
+        {L"Límite de FPS", L"FPS máximos con los FPS desbloqueados."},
+        {L"Permitir ultrapanorámico", L"Quita las bandas negras 16:9 en monitores anchos. Vuelve a aplicar la resolución si hace falta."},
+        {L"Frecuencia en pantalla completa (Hz)", L"Frecuencia que se pide en pantalla completa exclusiva; el juego suele pedir 60 Hz. Pon la de tu monitor. 0 la deja al desbloqueo de FPS. Vuelve a entrar en pantalla completa para aplicarla."},
+        {L"Saltar logos de inicio", L"Omite los logos al arrancar. Tiene efecto en el siguiente inicio."},
+        {L"Arma: hemorragia", L"Tus ataques acumulan hemorragia (sangrado). Usa la acumulación de las armas del propio juego. Se aplica desde el siguiente golpe, también a hechizos y habilidades que golpean. Hasta cinco efectos por ataque."},
+        {L"Arma: veneno", L"Tus ataques acumulan veneno. Usa la acumulación de las armas del propio juego. Se aplica desde el siguiente golpe, también a hechizos y habilidades que golpean. Hasta cinco efectos por ataque."},
+        {L"Arma: putrefacción", L"Tus ataques acumulan putrefacción escarlata. Usa la acumulación de las armas del propio juego. Se aplica desde el siguiente golpe, también a hechizos y habilidades que golpean. Hasta cinco efectos por ataque."},
+        {L"Arma: congelación", L"Tus ataques acumulan congelación. Usa la acumulación de las armas del propio juego. Se aplica desde el siguiente golpe, también a hechizos y habilidades que golpean. Hasta cinco efectos por ataque."},
+        {L"Arma: sueño", L"Tus ataques acumulan sueño. Usa la acumulación de las armas del propio juego. Se aplica desde el siguiente golpe, también a hechizos y habilidades que golpean. Hasta cinco efectos por ataque."},
+        {L"Daño físico (%)", L"Escala la parte física de tus ataques y hechizos. Se multiplica con Daño infligido. Se aplica desde el siguiente golpe."},
+        {L"Daño mágico (%)", L"Escala la parte mágica de tus ataques y hechizos. Se multiplica con Daño infligido. Se aplica desde el siguiente golpe."},
+        {L"Daño de fuego (%)", L"Escala la parte de fuego de tus ataques y hechizos. Se multiplica con Daño infligido. Se aplica desde el siguiente golpe."},
+        {L"Daño de rayo (%)", L"Escala la parte de rayo de tus ataques y hechizos. Se multiplica con Daño infligido. Se aplica desde el siguiente golpe."},
+        {L"Daño sagrado (%)", L"Escala la parte sagrada de tus ataques y hechizos. Se multiplica con Daño infligido. Se aplica desde el siguiente golpe."},
+        {L"Escalado de atributos (%)", L"Escala lo que Fuerza, Destreza, Inteligencia y Fe suman al daño del arma. Vuelve a equipar el arma para actualizarlo."},
+        {L"Peso de las armas (%)", L"Escala solo el peso de las armas. Se multiplica con Peso del equipo."},
+        {L"Daño físico recibido (%)", L"Escala la parte física de los ataques enemigos. Se multiplica con Daño recibido."},
+        {L"Daño mágico recibido (%)", L"Escala la parte mágica de los ataques enemigos. Se multiplica con Daño recibido."},
+        {L"Daño de fuego recibido (%)", L"Escala la parte de fuego de los ataques enemigos. Se multiplica con Daño recibido."},
+        {L"Daño de rayo recibido (%)", L"Escala la parte de rayo de los ataques enemigos. Se multiplica con Daño recibido."},
+        {L"Daño sagrado recibido (%)", L"Escala la parte sagrada de los ataques enemigos. Se multiplica con Daño recibido."},
+        {L"Acumulación de hemorragia (%)", L"Lo rápido que se acumula la hemorragia, en enemigos y en ti. 0% la desactiva. Se multiplica con Acumulación de estados."},
+        {L"Acumulación de veneno (%)", L"Lo rápido que se acumula el veneno, en enemigos y en ti. 0% lo desactiva. Se multiplica con Acumulación de estados."},
+        {L"Acumulación de putrefacción (%)", L"Lo rápido que se acumula la putrefacción escarlata, en enemigos y en ti. 0% la desactiva. Se multiplica con Acumulación de estados."},
+        {L"Acumulación de congelación (%)", L"Lo rápido que se acumula la congelación, en enemigos y en ti. 0% la desactiva. Se multiplica con Acumulación de estados."},
+        {L"Acumulación de sueño (%)", L"Lo rápido que se acumula el sueño, en enemigos y en ti. 0% lo desactiva. Se multiplica con Acumulación de estados."},
+        {L"Acumulación de locura (%)", L"Lo rápido que se acumula la locura, en enemigos y en ti. 0% la desactiva. Se multiplica con Acumulación de estados."},
+        {L"Acumulación de muerte (%)", L"Lo rápido que se acumula la muerte, en enemigos y en ti. 0% la desactiva. Se multiplica con Acumulación de estados."},
+        {L"Mejoras de arma permanentes", L"Las grasas y encantamientos de arma nunca se acaban. Se aplica a la siguiente mejora que uses. Anula Duración de mejoras de arma."},
+        {L"Mejoras propias permanentes (beta)", L"BETA: hechizos y encantamientos de mejora, bolos y otros efectos temporales sobre ti y tus aliados nunca se acaban. Se aplica a la siguiente. Anula Duración de mejoras propias."},
+        {L"Bloqueo perfecto", L"Todas las armas y escudos bloquean todo el daño físico, mágico, de fuego y de rayo. El daño sagrado mantiene su bloqueo habitual. Vuelve a equipar el escudo para actualizarlo."},
+        {L"Retroceso infligido (%)", L"Cuánto empujan tus golpes a los enemigos. Se aplica desde el siguiente golpe."},
+        {L"Retroceso recibido (%)", L"Cuánto te empujan los golpes enemigos. También afecta a PNJ y cenizas espirituales."},
+        {L"Efectos también en enemigos", L"Enemigos, PNJ y cenizas espirituales también aplican los efectos de arma activados arriba. Hace el juego más difícil."},
+        {L"Quitar inmunidades enemigas (beta)", L"BETA: los enemigos inmunes a veneno, putrefacción, hemorragia, congelación o sueño pasan a tener una resistencia normal. Locura y muerte siguen afectando solo a personajes tipo jugador. Se aplica a los enemigos cargados después: descansa en una gracia."},
+        {L"Curación del frasco carmesí (%)", L"Escala la vida que restaura el frasco de lágrimas carmesí, en todos sus niveles de mejora. 0% no cura."},
+        {L"PF del frasco cerúleo (%)", L"Escala los PF que restaura el frasco de lágrimas cerúleas, en todos sus niveles de mejora. 0% no restaura."},
+        {L"Coste de aguante de hechizos (%)", L"Escala el aguante que gastan hechicerías y encantamientos, también al cargarlos."},
+        {L"Hechizos en una sola ranura", L"Los hechizos que ocupan 2 o 3 ranuras de memoria pasan a ocupar 1. El resto no cambia."},
+        {L"Ignorar requisitos de hechizos", L"Lanza hechizos sin la Inteligencia ni la Fe que piden. No incluye los requisitos de Arcano."},
+        {L"Coste de PC de habilidades (%)", L"Escala los PC que gastan las cenizas de guerra, también al cargarlas y en los golpes de seguimiento. 0% las hace gratis y te deja siempre al menos 1 PC, que el juego necesita para la versión completa de la habilidad."},
+        {L"Llevar hasta 999 de cada objeto", L"Los objetos que se acumulan admiten 999 encima y en el cofre. Los objetos únicos (llaves, silbato, frascos) no cambian."},
+        {L"Velocidad de uso de objetos (%)", L"Beber frascos, usar consumibles y recoger objetos. Se multiplica con la velocidad general."},
+        {L"Precios de las tiendas (%)", L"Escala lo que cobran los mercaderes y demás tiendas, en runas o en objetos como los corazones de dragón. 0% lo hace todo gratis. Los intercambios por recuerdos siguen pidiéndolos. Se aplica la próxima vez que abras una tienda."},
+        {L"Fabricar sin materiales (beta)", L"BETA: las recetas de fabricación no piden materiales. Sigues necesitando el libro de recetas y el kit de fabricación. Al desactivarla vuelven los materiales de siempre."},
+        {L"Requisitos de atributos de armas (%)", L"Escala la Fuerza, Destreza, Inteligencia, Fe y Arcano necesarios para usar armas, escudos, bastones y sellos. 0% los elimina. Vuelve a equipar el arma para actualizarlo."},
+        {L"Mejorar sin materiales (beta)", L"BETA: mejorar armas (piedras de forja y piedras sombrías) y cenizas de espíritu (belladona) no pide materiales. Las runas se siguen cobrando salvo con Coste de mejora a 0%. Al desactivarla vuelven los materiales de siempre."},
+        {L"Ocultar casco", L"La armadura de cabeza se ve como la cabeza descubierta, así que se ven la cara y el pelo. La defensa, el equilibrio, el peso y los efectos no cambian. Vuelve a equipar el casco o pasa por una pantalla de carga para actualizarlo. No afecta a los atuendos de cuerpo entero."},
+    },
+    {L"Restaurar valores del juego", L"Desactiva todas las opciones vanilla y restaura los valores originales del juego."},
+    {L"Restablecer valores", L"Devuelve las opciones de esta página a los valores originales del juego."},
+    L"No disponible en esta versión del juego: no se encontraron los datos que modifica.",
+};
+
+const Texts kChinese{
+    {L"原版设置", L"艾尔登法环本体的额外选项。更改立即生效。仅限离线（关闭 EAC）。标有（测试版）的选项可能并非总是有效。"},
+    {
+        {L"玩家与灵马", L"你的生存、回复、装备重量、能力值需求与韧性，以及灵马。"},
+        {L"资源与消耗", L"精力、FP、道具、弹药以及各种行动的消耗。"},
+        {L"玩家速度", L"玩家的动作速度，包括整体和各类动作。"},
+        {L"增益与持续时间", L"增益、油脂和敌人减益的持续时间，或使其永久生效。"},
+        {L"造成伤害", L"你的伤害、各属性伤害、能力补正、架势伤害和击退。"},
+        {L"受到伤害", L"你受到的敌人伤害、各属性伤害、架势伤害、击退和格挡。"},
+        {L"异常状态", L"所有人的异常状态累积速度、你的免疫和敌人免疫。"},
+        {L"武器效果", L"为你的攻击附加异常状态，每种都有单独的开关。"},
+        {L"敌人", L"敌人的血量、韧性、速度与行为。"},
+        {L"骨灰", L"召唤消耗，以及何时何地可以召唤骨灰。"},
+        {L"卢恩与掉落", L"卢恩、道具掉落、强化费用、商店价格与制作。"},
+        {L"地图与传送", L"赐福、地图显示与传送。"},
+        {L"世界", L"时间与天气。"},
+        {L"镜头", L"视野与镜头行为。"},
+        {L"画面", L"后期处理与细节层次。"},
+        {L"显示与系统", L"帧率、画面比例、暂停与启动。"},
+    },
+    {
+        {L"自定义视野", L"缩放游戏视野。立即生效。"},
+        {L"视野 (%)", L"100% 为游戏原值。保留缩放效果。"},
+        {L"禁用镜头自动旋转", L"移动时镜头不再自动转到身后。"},
+        {L"禁用镜头复位", L"没有目标时按锁定不再将镜头转向前方。"},
+        {L"镜头距离 (%)", L"缩放镜头与角色的距离。在镜头切换时生效：骑马、锁定或进入其他区域。"},
+        {L"移除暗角", L"移除画面边缘的变暗效果。"},
+        {L"移除色差", L"移除画面边缘的彩色描边。"},
+        {L"远处完整动画", L"远处的敌人和 NPC 以完整帧率播放动画。CPU 占用略有增加。"},
+        {L"禁用抗锯齿 (TAA)", L"强制关闭游戏抗锯齿，包括时间性过滤。关闭此项后恢复你在菜单中的选择。"},
+        {L"禁用动态模糊", L"强制关闭游戏的动态模糊。关闭此项后恢复你在菜单中的选择。"},
+        {L"禁用景深", L"强制关闭游戏景深。关闭此项后恢复你在菜单中的选择。"},
+        {L"无敌", L"你不会受到伤害。"},
+        {L"不会死亡", L"仍会受到伤害，但血量永远不会低于 1。"},
+        {L"无限精力", L"行动不再消耗精力。"},
+        {L"无限 FP", L"法术和战技不再消耗 FP。"},
+        {L"无限消耗品", L"使用道具不会减少数量。"},
+        {L"无限箭矢与弩箭", L"弹药不会消耗。"},
+        {L"血量回复 (%/秒)", L"每秒回复最大血量的此比例。"},
+        {L"FP 回复 (%/秒)", L"每秒回复最大 FP 的此比例。"},
+        {L"额外精力回复 (%/秒)", L"每秒额外回复最大精力的此比例。"},
+        {L"装备重量 (%)", L"缩放武器和防具的重量。0% 时始终为轻负重。"},
+        {L"韧性 (%)", L"缩放防具的韧性。重新装备一件防具以刷新。"},
+        {L"无限韧性", L"普通攻击永远无法使你踉跄。需要穿戴一件防具，重新装备以刷新。投技仍然有效。"},
+        {L"无坠落伤害", L"无论高度多少，无论步行还是骑乘，坠落都不会伤害或杀死你和灵马。在无底深渊中会一直下落。"},
+        {L"异常状态免疫（测试版）", L"测试版：可能无法覆盖所有效果。中毒、腐败、出血、咒死、冻伤、睡眠和发狂不会在你身上累积。不影响敌人。"},
+        {L"造成伤害 (%)", L"缩放你的攻击和法术伤害。从下一次命中开始生效。"},
+        {L"受到伤害 (%)", L"缩放敌人的攻击伤害。也会影响 NPC 之间及骨灰的攻击。"},
+        {L"造成架势伤害 (%)", L"缩放你的攻击削减敌人韧性和架势的速度。"},
+        {L"受到架势伤害 (%)", L"缩放敌人攻击削减你韧性的速度。也会影响 NPC 和骨灰。"},
+        {L"精力消耗 (%)", L"缩放攻击和行动消耗的精力。"},
+        {L"法术 FP 消耗 (%)", L"缩放魔法和祷告的 FP 消耗。"},
+        {L"异常状态累积 (%)", L"中毒、腐败、出血、咒死、冻伤、睡眠和发狂。对所有人生效，包括你自己。"},
+        {L"一击必杀", L"你的攻击会立即击败敌人。"},
+        {L"武器附魔持续时间 (%)", L"油脂和武器附魔。对下一次施放或使用的增益生效。"},
+        {L"自身增益持续时间 (%)", L"增益法术与祷告、丸药及作用于你和同伴的其他限时效果。对下一次生效。"},
+        {L"敌人减益持续时间 (%)", L"作用于敌人的限时效果，例如降低防御。也会影响敌人对你施加的减益。"},
+        {L"整体速度 (%)", L"缩放你的所有动作：移动、攻击、翻滚和法术。"},
+        {L"攻击速度 (%)", L"武器攻击动作。与整体速度相乘。"},
+        {L"法术速度 (%)", L"施法动作。与整体速度相乘。"},
+        {L"翻滚与闪避速度 (%)", L"翻滚和后撤步。与整体速度相乘。"},
+        {L"移动速度 (%)", L"行走、奔跑和冲刺。与整体速度相乘。"},
+        {L"跳跃速度 (%)", L"起跳、下落和落地。跳跃攻击使用攻击速度。与整体速度相乘。"},
+        {L"敌人血量 (%)", L"缩放敌人血量。对之后加载的敌人生效：在赐福处休息。"},
+        {L"敌人韧性 (%)", L"缩放敌人踉跄前能承受的冲击。对之后加载的敌人生效：在赐福处休息。"},
+        {L"敌人无限韧性", L"敌人、NPC 和骨灰永远不会踉跄。在赐福处休息后生效。"},
+        {L"敌人速度 (%)", L"缩放所有其他角色的动作速度：敌人、NPC 和骨灰。灵马保持自身速度。立即生效。"},
+        {L"敌人不攻击", L"AI 控制的角色停止攻击。"},
+        {L"敌人不移动", L"AI 控制的角色原地不动。"},
+        {L"禁用敌人 AI", L"AI 控制的角色停止思考。"},
+        {L"灵马不会死亡", L"你的坐骑永远不会倒下。"},
+        {L"灵马速度 (%)", L"缩放灵马的动作速度，使其奔跑、跳跃和转向更快。无论步行还是骑乘，立即生效。"},
+        {L"死亡不掉卢恩", L"死亡时不再掉落卢恩。"},
+        {L"获得卢恩 (%)", L"缩放击败敌人获得的卢恩。对之后加载的敌人生效。"},
+        {L"道具掉落率 (%)", L"缩放敌人掉落道具的几率。200% 约使罕见掉落翻倍。与道具发现力叠加。"},
+        {L"骨灰消耗 (%)", L"缩放召唤骨灰所需的 FP 和血量。0% 为免费。"},
+        {L"强化费用 (%)", L"缩放铁匠强化武器和罗德莉卡强化骨灰收取的卢恩。除非开启“强化无需材料”，否则仍需要材料。0% 为免费。"},
+        {L"暂停 (Esc / Start)", L"按 Esc 或手柄 Start 键暂停或继续游戏。两者也会打开游戏菜单。"},
+        {L"设定时间", L"将世界时钟调到下方的小时，就像在赐福处休息。更改小时会再次应用。"},
+        {L"小时", L"“设定时间”使用的小时 (0-23)。"},
+        {L"冻结时间", L"停止世界时钟，当前时间保持不变，直到关闭此项。"},
+        {L"强制天气（测试版）", L"测试版：可能有效也可能无效。保持下方的天气；需要一两分钟过渡。雪和沙暴可能只短暂出现，或只在有该天气的地区出现。"},
+        {L"天气", L"上方选项开启时保持的天气。"},
+        {L"显示所有赐福", L"所有赐福都会显示在地图上并可传送。不会保存：关闭后恢复你已发现的赐福。"},
+        {L"显示完整地图", L"显示所有地图碎片区域。不会保存：关闭后恢复你自己的地图。"},
+        {L"任意地点传送", L"允许在传说地下城和其他封闭区域内传送。附近有敌人时仍无法传送。"},
+        {L"无需休息即可再次召唤 (beta)", L"BETA：骨灰死亡后无需在赐福休息即可再次召唤。关闭后恢复原版限制。"},
+        {L"远离召唤碑也能召唤 (beta)", L"BETA：大幅扩展每块召唤碑的生效范围，在其区域外也能召唤骨灰。关闭后恢复原版范围。"},
+        {L"解锁帧率", L"解除 60 FPS 限制。"},
+        {L"帧率上限", L"解锁帧率时的最大 FPS。"},
+        {L"允许超宽屏", L"移除宽屏显示器上的 16:9 黑边。如有需要请重新应用分辨率。"},
+        {L"全屏刷新率 (Hz)", L"独占全屏时请求的刷新率；游戏通常请求 60 Hz。请设为显示器的刷新率。0 表示交给帧率解锁处理。重新进入全屏后生效。"},
+        {L"跳过启动标志", L"跳过启动时的标志画面。下次启动时生效。"},
+        {L"武器：出血", L"你的攻击会累积出血。使用游戏自身武器的累积值。从下一次命中开始生效，也适用于命中的法术和战技。每次攻击最多五个效果。"},
+        {L"武器：中毒", L"你的攻击会累积中毒。使用游戏自身武器的累积值。从下一次命中开始生效，也适用于命中的法术和战技。每次攻击最多五个效果。"},
+        {L"武器：猩红腐败", L"你的攻击会累积猩红腐败。使用游戏自身武器的累积值。从下一次命中开始生效，也适用于命中的法术和战技。每次攻击最多五个效果。"},
+        {L"武器：冻伤", L"你的攻击会累积冻伤。使用游戏自身武器的累积值。从下一次命中开始生效，也适用于命中的法术和战技。每次攻击最多五个效果。"},
+        {L"武器：睡眠", L"你的攻击会累积睡眠。使用游戏自身武器的累积值。从下一次命中开始生效，也适用于命中的法术和战技。每次攻击最多五个效果。"},
+        {L"物理伤害 (%)", L"缩放你的攻击和法术中的物理部分。与“造成伤害”相乘。从下一次命中开始生效。"},
+        {L"魔力伤害 (%)", L"缩放你的攻击和法术中的魔力部分。与“造成伤害”相乘。从下一次命中开始生效。"},
+        {L"火焰伤害 (%)", L"缩放你的攻击和法术中的火焰部分。与“造成伤害”相乘。从下一次命中开始生效。"},
+        {L"雷电伤害 (%)", L"缩放你的攻击和法术中的雷电部分。与“造成伤害”相乘。从下一次命中开始生效。"},
+        {L"圣属性伤害 (%)", L"缩放你的攻击和法术中的圣属性部分。与“造成伤害”相乘。从下一次命中开始生效。"},
+        {L"能力补正 (%)", L"缩放力气、灵巧、智力和信仰为武器伤害提供的加成。重新装备武器以刷新。"},
+        {L"武器重量 (%)", L"仅缩放武器的重量。与“装备重量”相乘。"},
+        {L"受到物理伤害 (%)", L"缩放敌人攻击中的物理部分。与“受到伤害”相乘。"},
+        {L"受到魔力伤害 (%)", L"缩放敌人攻击中的魔力部分。与“受到伤害”相乘。"},
+        {L"受到火焰伤害 (%)", L"缩放敌人攻击中的火焰部分。与“受到伤害”相乘。"},
+        {L"受到雷电伤害 (%)", L"缩放敌人攻击中的雷电部分。与“受到伤害”相乘。"},
+        {L"受到圣属性伤害 (%)", L"缩放敌人攻击中的圣属性部分。与“受到伤害”相乘。"},
+        {L"出血累积 (%)", L"出血的累积速度，对敌人和你都有效。0% 为关闭。与“异常状态累积”相乘。"},
+        {L"中毒累积 (%)", L"中毒的累积速度，对敌人和你都有效。0% 为关闭。与“异常状态累积”相乘。"},
+        {L"猩红腐败累积 (%)", L"猩红腐败的累积速度，对敌人和你都有效。0% 为关闭。与“异常状态累积”相乘。"},
+        {L"冻伤累积 (%)", L"冻伤的累积速度，对敌人和你都有效。0% 为关闭。与“异常状态累积”相乘。"},
+        {L"睡眠累积 (%)", L"睡眠的累积速度，对敌人和你都有效。0% 为关闭。与“异常状态累积”相乘。"},
+        {L"发狂累积 (%)", L"发狂的累积速度，对敌人和你都有效。0% 为关闭。与“异常状态累积”相乘。"},
+        {L"咒死累积 (%)", L"咒死的累积速度，对敌人和你都有效。0% 为关闭。与“异常状态累积”相乘。"},
+        {L"武器附魔永久生效", L"油脂和武器附魔永不消失。对下一次使用的增益生效。覆盖“武器附魔持续时间”。"},
+        {L"自身增益永久生效（测试版）", L"测试版：增益法术与祷告、丸药及作用于你和同伴的其他限时效果永不消失。对下一次生效。覆盖“自身增益持续时间”。"},
+        {L"完美防御", L"所有武器和盾牌完全格挡物理、魔力、火焰和雷电伤害。圣属性伤害保持原有防御。重新装备盾牌以刷新。"},
+        {L"造成击退 (%)", L"你的攻击将敌人击退的距离。从下一次命中开始生效。"},
+        {L"受到击退 (%)", L"敌人攻击将你击退的距离。也会影响 NPC 和骨灰。"},
+        {L"敌人攻击也附带效果", L"敌人、NPC 和骨灰的攻击也会附带上方开启的武器效果。会提高游戏难度。"},
+        {L"移除敌人免疫（测试版）", L"测试版：对中毒、腐败、出血、冻伤或睡眠免疫的敌人改为普通抗性。发狂和咒死仍只对玩家类角色生效。对之后加载的敌人生效：在赐福处休息。"},
+        {L"红露滴圣杯瓶回复 (%)", L"缩放红露滴圣杯瓶回复的血量，所有强化等级都适用。0% 为不回复。"},
+        {L"蓝露滴圣杯瓶回复 (%)", L"缩放蓝露滴圣杯瓶回复的 FP，所有强化等级都适用。0% 为不回复。"},
+        {L"法术精力消耗 (%)", L"缩放魔法和祷告消耗的精力，包括蓄力施放。"},
+        {L"法术只占一个记忆栏", L"占用 2 或 3 个记忆栏的法术只占 1 个。其他法术不变。"},
+        {L"忽略法术需求", L"无需满足智力和信仰需求即可施放法术。不包括感应需求。"},
+        {L"战技 FP 消耗 (%)", L"缩放战灰的 FP 消耗，包括蓄力和追加攻击。0% 为免费，并始终保留至少 1 点 FP，游戏需要它来施放完整的战技。"},
+        {L"每种道具可携带 999 个", L"可堆叠的道具在身上和仓库中都能存放 999 个。唯一道具（关键道具、灵马笛、圣杯瓶）不变。"},
+        {L"道具使用速度 (%)", L"饮用圣杯瓶、使用消耗品和拾取物品的动作。与整体速度相乘。"},
+        {L"商店价格 (%)", L"缩放商人和其他商店的要价，无论是卢恩还是龙心脏等道具。0% 为全部免费。用回忆交换的物品仍需要回忆。下次打开商店时生效。"},
+        {L"制作无需材料（测试版）", L"测试版：制作配方不再需要材料。仍需要制作笔记和制作工具。关闭后恢复原有材料。"},
+        {L"武器能力值需求 (%)", L"缩放使用武器、盾牌、手杖和圣印记所需的力气、灵巧、智力、信仰和感应。0% 为取消需求。重新装备武器即可刷新。"},
+        {L"强化无需材料（测试版）", L"测试版：强化武器（锻造石与暗色锻造石）和骨灰（铃兰）不再需要材料。除非强化费用为 0%，否则仍需支付卢恩。关闭后恢复原有材料。"},
+        {L"隐藏头盔", L"头部防具显示为未戴头盔的样子，可以看到脸和头发。防御、韧性、重量和效果不变。重新装备头盔或经过一次读取画面即可刷新。不影响全身套装。"},
+    },
+    {L"恢复游戏默认值", L"关闭所有原版选项并恢复游戏原始数值。"},
+    {L"恢复默认值", L"将本页的选项恢复为游戏原始数值。"},
+    L"此游戏版本不可用：未找到其修改的数据。",
+};
+
+// Menu pages in display order; each lists its options in display order.
+struct Layout { Category category; std::initializer_list<Id> ids; };
+const Layout kLayout[]{
+    {cat_player, {god_mode, no_death, no_fall_damage, flask_hp, flask_fp, hp_regen, fp_regen,
+        stamina_regen, equip_weight, weapon_weight, weapon_requirements, player_poise, player_poise_lock,
+        torrent_no_death, torrent_speed, hide_helmet}},
+    {cat_resources, {infinite_stamina, infinite_fp, skill_fp_cost, infinite_items, infinite_arrows, carry_max,
+        stamina_cost, spell_fp_cost, spell_stamina_cost, spell_one_slot, spell_no_requirements}},
+    {cat_speed, {speed_global, speed_attack, speed_spell, speed_roll, speed_move, speed_jump, speed_item}},
+    {cat_buffs, {buff_weapon, buff_weapon_forever, buff_self, buff_self_forever, buff_enemy}},
+    {cat_dealt, {damage_dealt, dmg_physical, dmg_magic, dmg_fire, dmg_lightning, dmg_holy, weapon_scaling,
+        posture_dealt, knockback_dealt, one_hit_kill}},
+    {cat_taken, {damage_taken, taken_physical, taken_magic, taken_fire, taken_lightning, taken_holy,
+        posture_taken, knockback_taken, perfect_guard}},
+    {cat_status, {status_buildup, buildup_bleed, buildup_poison, buildup_rot, buildup_frost, buildup_sleep,
+        buildup_madness, buildup_blight, status_immunity, enemies_no_immunity}},
+    {cat_weapon, {weapon_bleed, weapon_poison, weapon_rot, weapon_frost, weapon_sleep, weapon_effects_enemies}},
+    {cat_enemies, {enemy_hp, enemy_poise, enemy_poise_lock, enemy_speed, enemies_no_attack, enemies_no_move,
+        enemies_no_ai}},
+    {cat_spirits, {ash_cost, ash_no_rest, ash_anywhere}},
+    {cat_runes, {rune_loss_off, runes_gained, loot_drop, upgrade_cost, upgrade_free, shop_price, craft_free}},
+    {cat_map, {all_graces, reveal_map, fast_travel_anywhere}},
+    {cat_world, {set_time, time_hour, freeze_time, set_weather, weather_type}},
+    {cat_camera, {fov_enabled, fov_percent, camera_distance, camera_rotate_off, camera_reset_off}},
+    {cat_image, {vignette_off, chromatic_off, aa_off, motion_blur_off, dof_off, animation_distance}},
+    {cat_display, {fps_unlock, fps_limit, refresh_rate, ultrawide, pause_key, skip_intro}},
+};
+
+void ERUI_CALL restore_page_defaults(void* target) noexcept {
+    const auto* layout = static_cast<const Layout*>(target);
+    if (!layout) return;
+    for (const Id i : layout->ids) restore_option(i);
+    request_save();
+    log(L"Vanilla settings: one page restored to game defaults.");
+}
+
+// ---------------------------------------------------------------------------
+// Hotkeys and profiles: change options from outside the menu
+
+const Texts& texts_for(std::string_view lang);
+
+bool same_key(std::wstring_view a, std::wstring_view b) noexcept {
+    return a.size() == b.size() &&
+        CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(),
+            static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
+
+Id find_option(std::wstring_view key) noexcept {
+    for (std::size_t i = 0; i < count; ++i)
+        if (same_key(g_options[i].key, key)) return static_cast<Id>(i);
+    return count;
+}
+
+Scale* find_scale(std::wstring_view key) noexcept {
+    if (!g_extended) return nullptr;
+    for (Scale& scale : g_scales)
+        if (same_key(scale.key, key)) return &scale;
+    return nullptr;
+}
+
+// Pushes an option's current value to its menu row (when the menu exists).
+void refresh_row(Id i) noexcept {
+    const auto& option = g_options[i];
+    if (!g_registration || option.row == ERUI_INVALID_ROW) return;
+    if (option.kind == Kind::toggle)
+        (void)g_registration->set_value(option.row, static_cast<std::uint8_t>(option.value));
+    else if (is_named(i))
+        (void)g_registration->set_custom_slider_index(option.row, static_cast<std::uint32_t>(option.value));
+    else
+        (void)g_registration->set_numeric_slider_value(option.row, option.value);
+}
+
+void set_scale_index(Scale& scale, std::uint8_t index) noexcept {
+    if (index >= kScaleCount || scale.index == index) return;
+    scale.index = index;
+    sync_scaled_default(scale);
+    sync_scaled_texts(scale);
+    if (g_registration && scale.row != ERUI_INVALID_ROW)
+        (void)g_registration->set_custom_slider_index(scale.row, index);
+}
+
+// Sets an option's raw slider/toggle value (not multiplied by its scale).
+bool set_option_raw(Id i, int value) noexcept {
+    if (i >= count || !available(i)) return false;
+    auto& option = g_options[i];
+    option.value = clamp_value(option, value);
+    apply(i);
+    refresh_row(i);
+    return true;
+}
+
+bool hotkey_is_toggle(std::wstring_view key, bool& toggle) noexcept {
+    const Id i = find_option(key);
+    if (i >= count || !available(i)) return false;
+    toggle = g_options[i].kind == Kind::toggle;
+    return true;
+}
+
+bool hotkey_get(std::wstring_view key, int& value) noexcept {
+    const Id i = find_option(key);
+    if (i >= count || !available(i)) return false;
+    value = value_of(i);
+    return true;
+}
+
+// Hotkey values are effective values: a scaled slider goes back to x1 first
+// so "> 200" always means 200 %.
+bool hotkey_set(std::wstring_view key, int value, int& applied) noexcept {
+    const Id i = find_option(key);
+    if (i >= count || !available(i)) return false;
+    if (Scale* const scale = scale_of(i)) set_scale_index(*scale, 0);
+    if (!set_option_raw(i, value)) return false;
+    request_save();
+    applied = value_of(i);
+    return true;
+}
+
+void hotkey_log(const wchar_t* message) noexcept {
+    log(message);
+}
+
+// Profiles live in DLLs\NativeTweaks\profiles\vanilla\Slot<N>.ini as UTF-16
+// INI files: [Profile] Name=..., [Vanilla] the same keys as NativeTweaks.ini.
+constexpr int kProfileSlots = 5;
+std::string g_profile_language = "en";  // last language the rows were built in
+
+std::wstring profile_folder() {
+    const std::size_t slash = g_config_path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return {};
+    return g_config_path.substr(0, slash + 1) + L"NativeTweaks\\profiles\\vanilla";
+}
+
+std::wstring profile_path(int slot) {
+    const std::wstring folder = profile_folder();
+    return folder.empty() ? folder : folder + L"\\Slot" + std::to_wstring(slot) + L".ini";
+}
+
+bool profile_exists(int slot) {
+    const std::wstring path = profile_path(slot);
+    const DWORD attributes = path.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::wstring profile_name(int slot) {
+    wchar_t name[64]{};
+    if (profile_exists(slot))
+        GetPrivateProfileStringW(L"Profile", L"Name", L"", name, 64, profile_path(slot).c_str());
+    return name;
+}
+
+bool write_profile(int slot) {
+    const std::wstring folder = profile_folder();
+    if (folder.empty()) return false;
+    const std::wstring parent = folder.substr(0, folder.find_last_of(L'\\'));
+    CreateDirectoryW(parent.substr(0, parent.find_last_of(L'\\')).c_str(), nullptr);
+    CreateDirectoryW(parent.c_str(), nullptr);
+    CreateDirectoryW(folder.c_str(), nullptr);
+    std::wstring name = profile_name(slot);
+    if (name.empty()) name = L"Profile " + std::to_wstring(slot);
+    std::wstring text = L"\xFEFF; NativeTweaks Vanilla Settings profile. Edit Name freely; keys left out\r\n"
+        L"; are not changed when the profile is loaded.\r\n[Profile]\r\nName=" + name + L"\r\n[Vanilla]\r\n";
+    for (std::size_t i = 0; i < count; ++i)
+        text += std::wstring(g_options[i].key) + L"=" + std::to_wstring(g_options[i].value) + L"\r\n";
+    if (g_extended)
+        for (const Scale& scale : g_scales)
+            text += std::wstring(scale.key) + L"=" + std::to_wstring(scale.index) + L"\r\n";
+    const std::wstring path = profile_path(slot);
+    const std::wstring temporary = path + L".tmp";
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written{};
+    const DWORD bytes = static_cast<DWORD>(text.size() * sizeof(wchar_t));
+    const bool ok = WriteFile(file, text.data(), bytes, &written, nullptr) && written == bytes;
+    CloseHandle(file);
+    if (!ok || !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(temporary.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool parse_profile_int(const wchar_t* text, int& value) noexcept {
+    wchar_t* end{};
+    const long parsed = std::wcstol(text, &end, 10);
+    if (end == text || *end) return false;
+    value = static_cast<int>(parsed);
+    return true;
+}
+
+// Applies every key the profile lists. Returns false when the file is missing.
+bool load_profile_slot(int slot) noexcept {
+    try {
+        if (!profile_exists(slot)) return false;
+        const std::wstring path = profile_path(slot);
+        std::vector<wchar_t> section(65536);
+        const DWORD length = GetPrivateProfileSectionW(L"Vanilla", section.data(),
+            static_cast<DWORD>(section.size()), path.c_str());
+        // Scales first, so the slider values that follow are read at x1..x100.
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const wchar_t* line = section.data(); line < section.data() + length && *line;
+                 line += std::wcslen(line) + 1) {
+                const std::wstring_view entry(line);
+                const std::size_t equals = entry.find(L'=');
+                if (equals == entry.npos) continue;
+                const std::wstring key(entry.substr(0, equals));
+                const std::wstring value_text(entry.substr(equals + 1));
+                int value{};
+                if (!parse_profile_int(value_text.c_str(), value)) continue;
+                if (Scale* const scale = find_scale(key)) {
+                    if (pass == 0 && value >= 0 && value < static_cast<int>(kScaleCount))
+                        set_scale_index(*scale, static_cast<std::uint8_t>(value));
+                    continue;
+                }
+                if (pass == 1) (void)set_option_raw(find_option(key), value);
+            }
+        }
+        request_save();
+        log((L"Vanilla settings: profile slot " + std::to_wstring(slot) + L" loaded.").c_str());
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// Hotkeys name a profile by slot number ("1", "Slot1") or by its Name.
+bool hotkey_load_profile(std::wstring_view name) noexcept {
+    try {
+        for (int slot = 1; slot <= kProfileSlots; ++slot) {
+            const std::wstring number = std::to_wstring(slot);
+            if (same_key(name, number) || same_key(name, L"Slot" + number) ||
+                (!profile_name(slot).empty() && same_key(name, profile_name(slot)))) {
+                return load_profile_slot(slot);
+            }
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+struct ProfileTexts {
+    const wchar_t* page;
+    const wchar_t* page_help;
+    const wchar_t* load;        // "Load: %s"
+    const wchar_t* load_help;
+    const wchar_t* save;        // "Save to slot %d"
+    const wchar_t* save_help;
+    const wchar_t* empty;       // empty slot name
+    const wchar_t* saved;
+    const wchar_t* loaded;
+    const wchar_t* missing;
+    const wchar_t* failed;
+};
+
+const ProfileTexts kProfileEnglish{
+    L"Profiles", L"Save all Vanilla Settings in one of five slots and load them later, here or with a hotkey ([Hotkeys] Profile.1 = Ctrl+1 in NativeTweaks.ini).",
+    L"Load: ", L"Apply every option saved in this slot. Profiles are stored in DLLs\\NativeTweaks\\profiles\\vanilla; you can rename them there.",
+    L"Save to slot ", L"Store the current Vanilla Settings in this slot, replacing what it held.",
+    L"(empty)", L"Profile saved.", L"Profile loaded.", L"This slot is empty. Save a profile in it first.",
+    L"The profile could not be saved."};
+const ProfileTexts kProfileSpanish{
+    L"Perfiles", L"Guarda todos los ajustes vanilla en una de cinco ranuras y cárgalos después, aquí o con un atajo ([Hotkeys] Profile.1 = Ctrl+1 en NativeTweaks.ini).",
+    L"Cargar: ", L"Aplica todas las opciones guardadas en esta ranura. Los perfiles se guardan en DLLs\\NativeTweaks\\profiles\\vanilla; allí puedes renombrarlos.",
+    L"Guardar en ranura ", L"Guarda los ajustes vanilla actuales en esta ranura y reemplaza lo que tenía.",
+    L"(vacía)", L"Perfil guardado.", L"Perfil cargado.", L"Esta ranura está vacía. Guarda antes un perfil en ella.",
+    L"No se pudo guardar el perfil."};
+const ProfileTexts kProfileChinese{
+    L"配置档", L"将所有原版设置保存到五个槽位之一，之后可在此处或用快捷键加载（NativeTweaks.ini 中 [Hotkeys] Profile.1 = Ctrl+1）。",
+    L"加载：", L"应用此槽位保存的所有选项。配置档保存在 DLLs\\NativeTweaks\\profiles\\vanilla，可在那里重命名。",
+    L"保存到槽位 ", L"将当前原版设置保存到此槽位，替换原有内容。",
+    L"（空）", L"配置档已保存。", L"配置档已加载。", L"此槽位为空。请先保存配置档。",
+    L"无法保存配置档。"};
+
+const ProfileTexts& profile_texts(std::string_view lang) noexcept {
+    if (lang == "es") return kProfileSpanish;
+    if (lang == "zh" || lang == "zht") return kProfileChinese;
+    return kProfileEnglish;
+}
+
+std::wstring maybe_traditional(std::string_view lang, const wchar_t* text) {
+    return lang == "zht" ? zht::convert(std::wstring_view(text)) : std::wstring(text);
+}
+
+live_text::Texts profile_row_texts(std::string_view lang, int slot, bool save) {
+    const ProfileTexts& t = profile_texts(lang);
+    if (save) {
+        return {maybe_traditional(lang, t.save) + std::to_wstring(slot),
+            maybe_traditional(lang, t.save_help), {}, {}};
+    }
+    std::wstring name = profile_name(slot);
+    if (name.empty()) name = maybe_traditional(lang, t.empty);
+    return {maybe_traditional(lang, t.load) + name, maybe_traditional(lang, t.load_help), {}, {}};
+}
+
+void profile_alert(const wchar_t* message) noexcept {
+    if (!g_registration) return;
+    erui::AlertOptions options{};
+    options.buttons = erui::AlertButtons::ok;
+    options.placement = erui::AlertPlacement::bottom;
+    (void)g_registration->alert(message, options);
+}
+
+std::wstring profile_message(const wchar_t* ProfileTexts::*field) {
+    return maybe_traditional(g_profile_language, profile_texts(g_profile_language).*field);
+}
+
+void ERUI_CALL save_profile_clicked(void* target) noexcept {
+    const int slot = static_cast<int>(reinterpret_cast<std::uintptr_t>(target));
+    try {
+        const bool ok = write_profile(slot);
+        log(ok ? L"Vanilla settings: profile saved." : L"Vanilla settings: a profile could not be saved.");
+        // The Load row shows the slot's name.
+        if (ok && g_registration) live_text::apply(g_registration->provider_handle(), g_profile_language.c_str());
+        profile_alert(profile_message(ok ? &ProfileTexts::saved : &ProfileTexts::failed).c_str());
+    } catch (...) {
+    }
+}
+
+void ERUI_CALL load_profile_clicked(void* target) noexcept {
+    const int slot = static_cast<int>(reinterpret_cast<std::uintptr_t>(target));
+    try {
+        const bool ok = load_profile_slot(slot);
+        profile_alert(profile_message(ok ? &ProfileTexts::loaded : &ProfileTexts::missing).c_str());
+    } catch (...) {
+    }
+}
+
+void add_profile_page(erui::Page& root, std::string_view lang, const wchar_t* parent_title) {
+    // Saving refreshes the menu texts in this language until the language
+    // selector applies another one (the producers below record it).
+    g_profile_language = std::string(lang);
+    const ProfileTexts& t = profile_texts(lang);
+    const std::wstring title = maybe_traditional(lang, t.page);
+    auto page = root.add_submenu(title, maybe_traditional(lang, t.page_help), parent_title, title);
+    live_text::track_submenu(page.handle(), [](const char* l) {
+        const ProfileTexts& x = profile_texts(l);
+        const std::wstring name = maybe_traditional(l, x.page);
+        return live_text::Texts{name, maybe_traditional(l, x.page_help),
+            maybe_traditional(l, texts_for(l).root.label), name};
+    });
+    for (int slot = 1; slot <= kProfileSlots; ++slot) {
+        void* const user = reinterpret_cast<void*>(static_cast<std::uintptr_t>(slot));
+        for (const bool save : {false, true}) {
+            const live_text::Texts row_texts = profile_row_texts(lang, slot, save);
+            const erui::RowHandle row = save
+                ? page.add_button(row_texts.label, row_texts.help, &save_profile_clicked, user)
+                : page.add_button(row_texts.label, row_texts.help, &load_profile_clicked, user);
+            live_text::track_row(row, [slot, save](const char* l) {
+                g_profile_language = l;
+                return profile_row_texts(l, slot, save);
+            });
+        }
+    }
+}
+
+} // namespace
+
+int audit(LogFn log_fn) noexcept {
+    g_log = log_fn;
+    for (Site* site : kSites) resolve(*site);
+    resolve(g_intro);
+    resolve_window();
+    resolve_map_flags();
+    resolve_fov_site();
+    const bool fall_site = find_unique(parse_pattern(
+        "48 8b c4 55 53 56 57 41 54 41 56 41 57 48 8d 68 b1 48 81 ec c0 00 00 00 48 c7 45 b7 fe ff ff ff "
+        "0f 29 70 b8 0f 29 78 a8 44 0f 29 40 98 44 0f 29 48 88 48 8b 05 ? ? ? ? 48 33 c4 48 89 45 cf "
+        "41 0f b6 f9 44 0f 28 ca 44 0f 28 c1")) != nullptr;
+    log(fall_site ? L"Vanilla site 'fall damage' found." : L"Vanilla site 'fall damage' not found (or ambiguous).");
+    g_statics = game::resolve_statics(g_log);
+    int unavailable = fall_site ? 0 : 1;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (available(static_cast<Id>(i))) continue;
+        ++unavailable;
+        wchar_t message[160]{};
+        swprintf_s(message, L"AUDIT: option %ls would be greyed out.", g_options[i].key);
+        log(message);
+    }
+    wchar_t summary[160]{};
+    swprintf_s(summary, L"AUDIT: %d of %d options would be unavailable.", unavailable,
+        static_cast<int>(count));
+    log(summary);
+    return unavailable;
+}
+
+void initialize(const std::wstring& config_path, LogFn log_fn) noexcept {
+    g_log = log_fn;
+    g_config_path = config_path;
+    perf::configure(g_config_path, g_log);
+    for (Site* site : kSites) resolve(*site);
+    resolve(g_intro);
+    resolve_window();
+    resolve_map_flags();
+    resolve_fov_site();
+    install_fall_hook();
+    g_statics = game::resolve_statics(g_log);
+    load_settings();
+    load_ranges();
+    g_param_event = CreateEventW(nullptr, FALSE, TRUE, nullptr);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!available(static_cast<Id>(i))) continue;
+        if (value_of(static_cast<Id>(i)) != g_options[i].fallback) apply(static_cast<Id>(i));
+    }
+    if (!g_config_path.empty()) {
+        g_save_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (g_save_event) start_thread(&save_worker, L"save");
+    }
+    if (g_pause.ready) start_thread(&pause_worker, L"pause");
+    if (g_window_slot) start_thread(&window_option_worker, L"window_option");
+    if (g_param_event && g_statics.layout_2_7_1 && g_statics.regulation_manager) start_thread(&param_worker, L"param");
+    if (g_statics.layout_2_7_1 && g_statics.world_chr_man) {
+        start_thread(&speed_worker, L"speed");
+        start_thread(&regen_worker, L"regen");
+        start_thread(&fall_worker, L"fall");
+        start_thread(&enemy_speed_worker, L"enemy_speed");
+        start_thread(&status_worker, L"status");
+    }
+    if (g_statics.layout_2_7_1) start_thread(&time_worker, L"time");
+    if (g_statics.layout_2_7_1) start_thread(&weather_worker, L"weather");
+    if (!g_config_path.empty()) {
+        hotkeys::Target target{};
+        target.is_toggle = &hotkey_is_toggle;
+        target.get = &hotkey_get;
+        target.set = &hotkey_set;
+        target.load_profile = &hotkey_load_profile;
+        target.log = &hotkey_log;
+        target.thread_started = &perf::thread_started;
+        hotkeys::start(g_config_path, target);
+    }
+    perf::start();
+    log(L"Vanilla settings initialized; saved choices applied.");
+}
+
+void attach_registration(const erui::Registration* registration) noexcept {
+    g_registration = registration;
+    // Fork export (r115): labels of options away from their game default are
+    // coloured. An older ERNativeUI.dll simply lacks it.
+    const HMODULE host = GetModuleHandleW(L"ERNativeUI.dll");
+    const auto set_default = host
+        ? reinterpret_cast<SetRowDefaultFn>(GetProcAddress(host, "ERNativeUIFork_SetRowDefault")) : nullptr;
+    // Scaled sliders show the applied value whether or not labels are coloured.
+    g_set_slider_texts = host
+        ? reinterpret_cast<SetSliderTextsFn>(GetProcAddress(host, "ERNativeUIFork_SetCustomSliderValues")) : nullptr;
+    if (registration)
+        for (const Scale& scale : g_scales)
+            if (scale.index != 0) sync_scaled_texts(scale);
+    // Optional (off by default): [General] HighlightChangedOptions = 1, or the
+    // optional package's marker file NativeTweaks.HighlightChanged.ini beside
+    // NativeTweaks.ini (so installing it never replaces the user's INI).
+    const bool enabled = optional_feature(L"HighlightChangedOptions", L"NativeTweaks.HighlightChanged.ini");
+    if (!registration || !set_default || !enabled) return;
+    const auto set_default_ex =
+        reinterpret_cast<SetRowDefaultExFn>(GetProcAddress(host, "ERNativeUIFork_SetRowDefaultEx"));
+    std::size_t failures{};
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& option = g_options[i];
+        if (option.row == ERUI_INVALID_ROW) continue;
+        const std::int64_t value = is_named(static_cast<Id>(i))
+            ? option.fallback - option.minimum : option.fallback;
+        const ERUI_Result result = set_default_ex
+            ? set_default_ex(registration->provider_handle(), option.row, value,
+                  higher_is_worse(static_cast<Id>(i)) ? 1u : 0u)
+            : set_default(registration->provider_handle(), option.row, value);
+        if (result != ERUI_OK) ++failures;
+    }
+    g_set_default = set_default;
+    g_set_default_ex = set_default_ex;
+    for (const Scale& scale : g_scales) {
+        if (scale.row == ERUI_INVALID_ROW) continue;
+        if (set_default(registration->provider_handle(), scale.row, 0) != ERUI_OK) ++failures;
+        sync_scaled_default(scale);
+    }
+    if (failures) log(L"Vanilla settings: some default values were not accepted by ERNativeUI.");
+}
+
+namespace {
+
+// language: "en", "es", "zh" or "zht" (Traditional, converted from kChinese).
+const Texts& base_texts_for(std::string_view lang) {
+    if (lang == "es") return kSpanish;
+    if (lang == "zh") return kChinese;
+    if (lang == "zht") {
+        static const Texts traditional = zht::convert_table(kChinese);
+        return traditional;
+    }
+    return kEnglish;
+}
+
+// Built-in table with the lang\<code>.txt overrides, matched by English text.
+Texts overridden_table(std::string_view lang) noexcept {
+    Texts result = base_texts_for(lang);
+    auto** fields = reinterpret_cast<const wchar_t**>(&result);
+    const auto* english = reinterpret_cast<const wchar_t* const*>(&kEnglish);
+    for (std::size_t i = 0; i < sizeof(Texts) / sizeof(const wchar_t*); ++i)
+        fields[i] = translate_text(lang, english[i], fields[i]);
+    return result;
+}
+
+const Texts& texts_for(std::string_view lang) {
+    static const Texts tables[]{overridden_table("en"), overridden_table("es"),
+        overridden_table("zh"), overridden_table("zht")};
+    if (lang == "es") return tables[1];
+    if (lang == "zh") return tables[2];
+    if (lang == "zht") return tables[3];
+    return tables[0];
+}
+
+// Value names of the named sliders, in WeatherType order (see weather_worker).
+constexpr std::size_t kWeatherCount = 13;
+constexpr const wchar_t* kWeatherEnglish[kWeatherCount]{
+    L"Sunny", L"Clear", L"Light clouds", L"Cloudy", L"Rain", L"Heavy rain", L"Storm",
+    L"Battle storm", L"Snow", L"Heavy snow", L"Fog", L"Heavy fog", L"Sandstorm"};
+// About 13 characters at most: the slider value field is 160 px wide (10 px
+// left margin) with the packaged GFX (--wide-slider-values) and clips the rest.
+constexpr const wchar_t* kWeatherSpanish[kWeatherCount]{
+    L"Soleado", L"Despejado", L"Nubes ligeras", L"Nublado", L"Lluvia",
+    L"Lluvia fuerte", L"Tormenta", L"Tempestad", L"Nieve", L"Nieve fuerte",
+    L"Niebla", L"Niebla densa", L"Polvareda"};
+constexpr const wchar_t* kWeatherChinese[kWeatherCount]{
+    L"晴天", L"晴朗", L"少云", L"多云", L"雨", L"大雨", L"暴风雨", L"战斗风暴", L"雪",
+    L"大雪", L"雾", L"浓雾", L"沙暴"};
+
+// Row under a scaled slider.
+Text builtin_scale_text(std::string_view lang) noexcept {
+    if (lang == "es")
+        return {L"    Escala", L"Multiplica el valor del control de arriba. Por ejemplo, 250% con ×10 aplica 2500%."};
+    if (lang == "zh") return {L"    倍率", L"将上方数值乘以此倍率。例如 250% ×10 即为 2500%。"};
+    if (lang == "zht") return {L"    倍率", L"將上方數值乘以此倍率。例如 250% ×10 即為 2500%。"};
+    return {L"    Scale", L"Multiplies the value above. For example, 250% at ×10 applies 2500%."};
+}
+
+Text scale_text(std::string_view lang) noexcept {
+    const Text english = builtin_scale_text("en");
+    const Text text = builtin_scale_text(lang);
+    return {translate_text(lang, english.label, text.label),
+        translate_text(lang, english.help, text.help)};
+}
+
+std::vector<std::wstring> scale_names() {
+    std::vector<std::wstring> names;
+    for (const int factor : kScaleFactors) names.push_back(L"×" + std::to_wstring(factor));
+    return names;
+}
+
+std::vector<std::wstring> value_names(std::string_view lang, Id i) {
+    if (!is_named(i)) return {};
+    const wchar_t* const* names = kWeatherEnglish;
+    if (lang == "es") names = kWeatherSpanish;
+    else if (lang == "zh" || lang == "zht") names = kWeatherChinese;
+    std::vector<std::wstring> result;
+    result.reserve(kWeatherCount);
+    for (std::size_t n = 0; n < kWeatherCount; ++n)
+        result.push_back(translate_text(lang, kWeatherEnglish[n],
+            lang == "zht" ? zht::convert(names[n]) : names[n]));
+    return result;
+}
+
+// Speed sliders list the animation ids they cover.
+std::wstring option_help(std::string_view lang, Id i) {
+    const Texts& t = texts_for(lang);
+    if (!available(i)) return t.unavailable;
+    std::wstring help = t.options[i].help;
+    const std::wstring hotkey = hotkeys::hotkey_for(g_options[i].key);
+    if (!hotkey.empty()) {
+        if (lang == "es") help += L" Atajo: " + hotkey + L".";
+        else if (lang == "zh" || lang == "zht") help += L" 快捷键：" + hotkey + L"。";
+        else help += L" Hotkey: " + hotkey + L".";
+    }
+    for (std::size_t c = 0; c < kAnimCategories; ++c) {
+        if (kSpeedIds[c] != i) continue;
+        const std::wstring ids = describe_ids(c);
+        if (ids.empty()) break;
+        if (lang == "zh") help += L" 动作 ID：" + ids + L"。";
+        else if (lang == "zht") help += L" 動作 ID：" + ids + L"。";
+        else help += L" Ids: " + ids + L".";
+        break;
+    }
+    return help;
+}
+
+} // namespace
+
+void add_pages(erui::Page& parent, const char* language) noexcept {
+    const std::string_view lang = language ? language : "en";
+    const Texts& t = texts_for(lang);
+    auto root = parent.add_submenu(t.root.label, t.root.help, t.root.label, t.root.label);
+    live_text::track_submenu(root.handle(), [](const char* l) {
+        const Texts& x = texts_for(l);
+        return live_text::Texts{x.root.label, x.root.help, x.root.label, x.root.label};
+    });
+
+    for (const auto& layout : kLayout) {
+        const Text& category = t.categories[layout.category];
+        auto page = root.add_submenu(category.label, category.help, t.root.label, category.label);
+        const Category which = layout.category;
+        live_text::track_submenu(page.handle(), [which](const char* l) {
+            const Texts& x = texts_for(l);
+            return live_text::Texts{x.categories[which].label, x.categories[which].help,
+                x.root.label, x.categories[which].label};
+        });
+        for (const Id i : layout.ids) {
+            auto& option = g_options[i];
+            if (!t.options[i].label || !t.options[i].help) {  // a missing text must not crash the menu
+                log(L"Vanilla settings: an option has no menu text; skipped.");
+                continue;
+            }
+            const bool ok = available(i);
+            std::wstring help;
+            try {
+                help = option_help(lang, i);
+            } catch (...) {
+                help = ok ? t.options[i].help : t.unavailable;
+            }
+            if (option.kind == Kind::toggle) {
+                option.row = page.add_toggle(t.options[i].label, help, option.value != 0,
+                    &option_changed, &option, ok);
+            } else if (is_named(i)) {
+                std::vector<std::wstring> names;
+                try {
+                    names = value_names(lang, i);
+                } catch (...) {
+                }
+                if (names.size() != static_cast<std::size_t>(option.maximum - option.minimum + 1)) {
+                    log(L"Vanilla settings: a named slider has the wrong number of names; skipped.");
+                    continue;
+                }
+                erui::CustomSliderOptions slider{};
+                slider.value_count = static_cast<std::uint32_t>(names.size());
+                slider.initial_index = static_cast<std::uint32_t>(option.value - option.minimum);
+                slider.enabled = ok;
+                slider.format_value = [&names](std::uint32_t index, std::uint32_t) {
+                    return names[index];
+                };
+                option.row = page.add_custom_slider(t.options[i].label, help, slider,
+                    &named_slider_changed, &option);
+            } else {
+                erui::NumericSliderOptions slider{};
+                slider.minimum = option.minimum;
+                slider.maximum = option.maximum;
+                slider.step = option.step;
+                slider.initial_value = option.value;
+                slider.decimal_places = 0u;
+                slider.suffix = option.suffix;
+                slider.enabled = ok;
+                option.row = page.add_slider(t.options[i].label, help, slider,
+                    &slider_changed, &option);
+            }
+            live_text::track_row(option.row, [i](const char* l) {
+                // Another language may lack this text: keep the English one.
+                const bool complete = texts_for(l).options[i].label && texts_for(l).options[i].help;
+                const char* const code = complete ? l : "en";                return live_text::Texts{texts_for(code).options[i].label, option_help(code, i), {}, {},
+                    value_names(l, i)};
+            });
+            if (Scale* const scale = scale_of(i)) {
+                const std::vector<std::wstring> names = scale_names();
+                const Text text = scale_text(lang);
+                erui::CustomSliderOptions slider{};
+                slider.value_count = static_cast<std::uint32_t>(names.size());
+                slider.initial_index = scale->index;
+                slider.enabled = ok;
+                slider.format_value = [&names](std::uint32_t index, std::uint32_t) {
+                    return names[index];
+                };
+                scale->row = page.add_custom_slider(text.label, text.help, slider, &scale_changed, scale);
+                live_text::track_row(scale->row, [](const char* l) {
+                    const Text x = scale_text(l);
+                    return live_text::Texts{x.label, x.help, {}, {}, scale_names()};
+                });
+            }
+        }
+        const auto page_restore = page.add_button(t.restore_page.label, t.restore_page.help,
+            &restore_page_defaults, const_cast<Layout*>(&layout));
+        live_text::track_row(page_restore, [](const char* l) {
+            const Texts& x = texts_for(l);
+            return live_text::Texts{x.restore_page.label, x.restore_page.help, {}, {}};
+        });
+    }
+
+    add_profile_page(root, lang, t.root.label);
+
+    const auto restore = root.add_button(t.restore.label, t.restore.help, &restore_defaults, nullptr);
+    live_text::track_row(restore, [](const char* l) {
+        const Texts& x = texts_for(l);
+        return live_text::Texts{x.restore.label, x.restore.help, {}, {}};
+    });
+}
+
+} // namespace vanilla

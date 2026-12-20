@@ -1,0 +1,2 @@
+EldenRingMods by techiew (Marius Storvik) - https://github.com/techiew/EldenRingMods
+MIT License (LICENSE). Portions of the techniques/code are adapted in ModForge.
