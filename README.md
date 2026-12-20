@@ -1,5 +1,7 @@
 # NativeTweaks
 
+[Español](README.es.md) · [Downloads](#download) · [For mod authors](#for-mod-authors) · [Build](#build)
+
 **NativeTweaks r165** · [Download ZIP](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165.zip) · [Compatibility ZIP](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165-Compatibility.zip) · [Source](https://github.com/ArialSenki/NativeTweaks/tree/r165) · [Release notes](https://github.com/ArialSenki/NativeTweaks/releases/tag/r165) · [Nexus Mods](https://www.nexusmods.com/eldenring/mods/11339?tab=files)
 
 For a complete source checkout, use `git clone --recurse-submodules --branch r165 https://github.com/ArialSenki/NativeTweaks.git`. This includes [Multiple Spirit Ashes 1.0.7](https://github.com/ArialSenki/MultipleSpiritAshes/tree/v1.0.7). [ERNativeUI](https://github.com/ArialSenki/ERNativeUI/tree/nativetweaks) is maintained separately.
@@ -20,7 +22,7 @@ Supported game versions: 2.7.0.0 (1.17), 2.7.1.0 (1.17.1), 2.7.2.0 (1.17.2), Jap
 
 NativeTweaks includes Multiple Spirit Ashes. Install [the standalone mod](https://github.com/ArialSenki/MultipleSpiritAshes) if you want that feature without NativeTweaks. If the standalone DLL is loaded alongside NativeTweaks, the built-in copy stays off.
 
-Player documentation (installation for MO2, Mod Engine 3, Mod Engine 2 and Elden Mod Loader; every option) is the `README.txt` shipped in each release archive. The work log is [`PROGRESS.md`](PROGRESS.md) (in Spanish).
+Player documentation (installation for MO2, Mod Engine 3, Mod Engine 2 and Elden Mod Loader; every option) is the `README.txt` shipped in each release archive.
 
 ## Layout
 
@@ -42,7 +44,7 @@ Player documentation (installation for MO2, Mod Engine 3, Mod Engine 2 and Elden
 - [`docs/INI_TEMPLATE_FOR_MODDERS.md`](docs/INI_TEMPLATE_FOR_MODDERS.md) and [`docs/INI_TEMPLATE_GUIDE.txt`](docs/INI_TEMPLATE_GUIDE.txt): describe an INI so its page shows proper toggles, sliders and lists.
 - [`docs/LIVE_RELOAD_API_V1.md`](docs/LIVE_RELOAD_API_V1.md) and [`docs/LIVE_RELOAD_GUIDE.md`](docs/LIVE_RELOAD_GUIDE.md): the optional `NativeTweaks_RequestReloadV1` / `NativeTweaks_GetReloadStatusV1` exports that let NativeTweaks apply saved values without a restart.
 - Your own native pages: register them with ERNativeUI directly (its public API); the old ERMS provider proposal is kept in `docs/historico/`.
-- The ERNativeUI fork's own API (talk menu, text inputs, live texts) is documented in the fork, `docs/fork/api.md`.
+- The ERNativeUI fork's own API (talk menu, text inputs, live texts) is documented in the fork, [fork API](https://github.com/ArialSenki/ERNativeUI/blob/nativetweaks/docs/fork/api.md).
 
 ## Build
 
