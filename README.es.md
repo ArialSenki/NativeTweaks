@@ -1,5 +1,7 @@
 # NativeTweaks
 
+[Release history / Historial](HISTORY.md)
+
 **NativeTweaks r165** · [Descargar ZIP](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165.zip) · [Compatibilidad](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165-Compatibility.zip) · [Código](https://github.com/ArialSenki/NativeTweaks/tree/r165) · [Cambios](https://github.com/ArialSenki/NativeTweaks/releases/tag/r165) · [Nexus Mods](https://www.nexusmods.com/eldenring/mods/11339?tab=files)
 
 ## Para jugar

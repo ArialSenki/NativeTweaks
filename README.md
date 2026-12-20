@@ -1,6 +1,6 @@
 # NativeTweaks
 
-[Español](README.es.md) · [Downloads](#download) · [For mod authors](#for-mod-authors) · [Build](#build)
+[Español](README.es.md) · [Downloads](#download) · [For mod authors](#for-mod-authors) · [Build](#build) · [Release history / Historial](HISTORY.md)
 
 **NativeTweaks r165** · [Download ZIP](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165.zip) · [Compatibility ZIP](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165-Compatibility.zip) · [Source](https://github.com/ArialSenki/NativeTweaks/tree/r165) · [Release notes](https://github.com/ArialSenki/NativeTweaks/releases/tag/r165) · [Nexus Mods](https://www.nexusmods.com/eldenring/mods/11339?tab=files)
 
