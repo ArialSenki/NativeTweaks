@@ -63,3 +63,11 @@ The `msa` submodule points to the exact source used by each release. / Cada publ
 | `r164` | [v1.0.6](https://github.com/ArialSenki/MultipleSpiritAshes/tree/d3ba0ef3ac69dc6649e38ff839905da3ace3a6bf) |
 | `r153` | [v1.0.0](https://github.com/ArialSenki/MultipleSpiritAshes/tree/5e0a9ef2dd3571fb5dd48c9096e5f9dad5ebfaa9) |
 | `r152` | [v1.0.0](https://github.com/ArialSenki/MultipleSpiritAshes/tree/5e0a9ef2dd3571fb5dd48c9096e5f9dad5ebfaa9) |
+
+## What's in each ZIP / Contenido de los ZIP
+
+The four GitHub releases each have a Standard and a Compatibility ZIP. Within each pair, the only content change is `HudRows = 1` versus `HudRows = 0` in `DLLs/NativeTweaks.ini`. [Check which ERNativeUI DLL ships with your version](https://github.com/ArialSenki/ERNativeUI/blob/main/HISTORY.md).
+
+Cada una de las cuatro publicaciones de GitHub ofrece dos variantes. En cada pareja solo cambia el valor de `HudRows` en el INI. Conserva la DLL de ERNativeUI que viene en el ZIP. [Consulta las versiones incluidas](https://github.com/ArialSenki/ERNativeUI/blob/main/HISTORY.md).
+
+Older source snapshots for r164 and r165 mention a work log that is absent from the tags. For the release notes, use [the changelog](CHANGELOG.md). Las etiquetas r164 y r165 mencionan un registro de trabajo que no se incluyó. Los cambios publicados se pueden consultar en el historial.
