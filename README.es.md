@@ -1,24 +1,30 @@
 # NativeTweaks
 
-[Release history / Historial](HISTORY.md)
+**[Descargar r165](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165.zip)** · [Compatibilidad](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165-Compatibility.zip) · [Nexus Mods](https://www.nexusmods.com/eldenring/mods/11339?tab=files) · [Historial](HISTORY.md) · [English](README.md)
 
-**NativeTweaks r165** · [Descargar ZIP](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165.zip) · [Compatibilidad](https://github.com/ArialSenki/NativeTweaks/releases/download/r165/NativeTweaks-r165-Compatibility.zip) · [Código](https://github.com/ArialSenki/NativeTweaks/tree/r165) · [Cambios](https://github.com/ArialSenki/NativeTweaks/releases/tag/r165) · [Nexus Mods](https://www.nexusmods.com/eldenring/mods/11339?tab=files)
+Cambia ajustes de Elden Ring y edita los INI de tus mods sin salir del juego. Entra en **Sistema → NativeTweaks** o pulsa **F11** para abrir la tienda de objetos y recuperar frascos. El menú usa [mi fork](https://github.com/ArialSenki/ERNativeUI/tree/nativetweaks) de [ERNativeUI de Flammrock](https://github.com/Flammrock/ERNativeUI).
 
-## Para jugar
+**PC, solo sin conexión y con Easy Anti-Cheat desactivado.** Compatible con 1.17 (2.7.0.0), 1.17.1 (2.7.1.0 y 2.7.1.1 japonesa) y 1.17.2 (2.7.2.0 y 2.7.2.1 japonesa).
 
-Si ya usas NativeTweaks, no necesitas instalar Multiple Spirit Ashes aparte. Si cargas también la DLL independiente, la versión integrada se desactiva.
+## Qué archivo elegir
 
-Mod para Elden Ring (DLL) que añade una pestaña nativa **NativeTweaks** al menú Sistema del juego, a través de un fork de [ERNativeUI](https://github.com/Flammrock/ERNativeUI). La pestaña tiene:
+La descarga estándar muestra una fila de vida por cada ceniza invocada. Si otro mod toca esa parte de la interfaz, elige **Compatibilidad** para conservar el panel original. Las DLL de los dos ZIP de r165 son idénticas. La variante de compatibilidad usa `HudRows = 0` en `[SpiritAshes]`. Si conservas tu INI anterior, revisa ese valor.
 
-- **Ajustes del juego (Vanilla Settings)**: más de 180 opciones para Elden Ring, por páginas. Se aplican al momento y se guardan en `NativeTweaks.ini`.
-- **Páginas de mods**: cada mod DLL con un INI al lado tiene su página para cambiar sus valores desde el juego. Los mods pueden describir su INI con una plantilla y aplicar los cambios en vivo con una API opcional.
+## Instalación y ajustes
 
-En el menú de diálogo de ERNativeUI (F11) añade la **Tienda de objetos**, con todos los objetos que se pueden conseguir, sus ajustes (nivel de mejora, precio) y **Recuperar frascos**.
+1. Cierra el juego y haz una copia de tus partidas y archivos INI. Instala un solo ZIP en MO2 con soporte para DLL de Elden Ring. Conserva la carpeta `DLLs` y activa el mod.
+2. Carga la `ERNativeUI.dll` incluida antes que `NativeTweaks.dll`. Si usas Solid Uncapper, carga su DLL primero. La instalación documentada en el juego se hizo con MO2. El `README.txt` del ZIP también explica los pasos para Mod Engine 3, Mod Engine 2 y Elden Mod Loader.
+3. Abre **Sistema → NativeTweaks**. Los más de 180 ajustes del juego incluyen combate, equipo, movimiento, cámara e invocaciones. Se guardan en `NativeTweaks.ini`.
+4. Cada mod con su INI junto a la DLL tiene su propia página. Si implementa la recarga en vivo, puede aplicar los cambios al guardar. Otros mods requieren reiniciar el juego.
 
-Versiones del juego: 2.7.0.0 (1.17), 2.7.1.0 (1.17.1), 2.7.2.0 (1.17.2) y las japonesas 2.7.1.1 y 2.7.2.1, en PC. Solo sin conexión y con Easy Anti-Cheat desactivado.
+**Multiple Spirit Ashes ya viene incluido.** Si cargas también la DLL independiente, la copia integrada se desactiva.
 
-La documentación para jugadores es el `README.txt` de cada archivo publicado. La estructura del código, la compilación y las guías para autores de mods están en [`README.md`](README.md), en inglés.
+Para desinstalarlo, desactiva el mod o retira sus archivos. Conserva las bibliotecas compartidas que necesiten otros mods. Los objetos que hayas conseguido pueden quedar en la partida. Si hace falta, vuelve a tu copia anterior.
+
+Si algo falla, [abre una incidencia](https://github.com/ArialSenki/NativeTweaks/issues) con las versiones del juego y del mod, el cargador, el orden de carga y los pasos. Quita los datos personales del registro.
 
 ## Para compilar
 
 Usa `git clone --recurse-submodules --branch r165 https://github.com/ArialSenki/NativeTweaks.git`. Incluye [Multiple Spirit Ashes 1.0.7](https://github.com/ArialSenki/MultipleSpiritAshes/tree/v1.0.7). [ERNativeUI](https://github.com/ArialSenki/ERNativeUI/tree/nativetweaks) se mantiene por separado.
+
+[Instrucciones de compilación](README.md#build) · [Guías para autores](README.md#for-mod-authors) · [Créditos y licencias](README.md#licences)

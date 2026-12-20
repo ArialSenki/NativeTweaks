@@ -36,4 +36,4 @@ Rust staticlib linked into NativeTweaks.dll and also built on its own. Its FD4 f
 - **Game memory.** Every read of game memory outside the game thread goes through guarded copies (access violations only).
 - **Crash dumps.** Release builds write a PDB next to the DLL, kept with each release, so players' crash dumps can be read.
 
-The work log, with every test and its result, is [`PROGRESS.md`](PROGRESS.md).
+See [Build](README.md#build) for the test requirements and [the changelog](CHANGELOG.md) for release notes.
