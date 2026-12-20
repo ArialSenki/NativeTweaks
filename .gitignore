@@ -1,0 +1,7 @@
+build*/
+tests/out/
+tools/audit/out/
+*.log
+msa/target/
+npc/mod/target/
+msa/test-gfx/

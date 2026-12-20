@@ -1,0 +1,45 @@
+[package]
+name = "multiple-spirit-ashes"
+version = "1.0.4"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Multiple Spirit Ashes (Nexus 11158). Built into NativeTweaks.dll as a static
+# library (the Hub starts it and drives its settings, see src/lib.rs, nt_msa_*)
+# and, through standalone/, as the standalone MultipleSpiritAshes.dll.
+# The matching fromsoftware-rs crates and licenses are in vendor/.
+[dependencies]
+eldenring = { path = "vendor/fromsoftware-rs/crates/eldenring" }
+fromsoftware-shared = { path = "vendor/fromsoftware-rs/crates/shared" }
+pelite = "0.10"
+# NPC Spawner (in ../npc/mod), built
+# into NativeTweaks.dll through the "npc-spawner" feature (msa/build.cmd turns
+# it on; the standalone MultipleSpiritAshes.dll leaves it out). See src/npc.rs.
+npc-spawner = { path = "../npc/mod", default-features = false, features = ["builtin"], optional = true }
+[dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Kernel",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+]
+
+[features]
+# Melina as a companion (src/melina.rs): unfinished, off in every release.
+melina = []
+# NPC Spawner built in (src/npc.rs): the Hub's static library only.
+npc-spawner = ["dep:npc-spawner"]
+
+[lib]
+name = "multiple_spirit_ashes"
+# staticlib: linked into NativeTweaks.dll; rlib: used by standalone/ (MultipleSpiritAshes.dll).
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+debug = 2
+strip = "none"
