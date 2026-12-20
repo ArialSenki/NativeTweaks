@@ -1478,3 +1478,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+------------------------------------------------------------------------------
+Ideas and references (no code used)
+------------------------------------------------------------------------------
+- Nordgaren, Erd-Tools: turning off the game's "in combat" checks (Craft in
+  combat, Map in combat).
+- Dweet and HonorKnight26, Player Ragdoll Physics: Ragdoll on death.
+- The Grand Archives, Elden Ring cheat table, and vswarte, fromsoftware-rs
+  (MIT OR Apache-2.0, license above): the "Rune Arc active" byte and the ride
+  module layout used by Great Rune without Rune Arc and Torrent anywhere.
